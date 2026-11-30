@@ -14,6 +14,17 @@ if(NOT GENERATED)
 endif()
 set(INCLUDES "${CMAKE_SOURCE_DIR}/runtime/common" "${RT}/recomp32" "${RT}/native32" "${RT}/hybrid" "${NFS_CORE}/src/runtime" "${NFS_CORE}/src/platform" "${GEN}")
 set(DEFINITIONS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL RECOMP_NATIVE_RANGE _CRT_SECURE_NO_WARNINGS)
+# DIAGNOSTIC (off by default): -DBLUR_CALLTRACE_GEN=recomp_0139;... builds
+# those generated files with a RECOMP_CALL that logs every direct call's
+# callee, arguments and return value (runtime/host/blur_calltrace.h; enabled
+# at run time by BLUR_CALLTRACE=<lo>-<hi>).
+set(BLUR_CALLTRACE_GEN "" CACHE STRING "Generated files to build with the direct-call tracer")
+foreach(name ${BLUR_CALLTRACE_GEN})
+  list(REMOVE_ITEM GENERATED "${GEN}/${name}.c")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/calltrace/${name}_traced.c"
+    "#include \"${CMAKE_SOURCE_DIR}/runtime/host/blur_calltrace.h\"\n#include \"${GEN}/${name}.c\"\n")
+  list(APPEND GENERATED "${CMAKE_CURRENT_BINARY_DIR}/calltrace/${name}_traced.c")
+endforeach()
 add_library(blur_generated OBJECT ${GENERATED} runtime/common/blur_securom_vm.c)
 target_include_directories(blur_generated PRIVATE ${INCLUDES})
 target_compile_definitions(blur_generated PRIVATE ${DEFINITIONS})
