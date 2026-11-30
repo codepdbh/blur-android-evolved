@@ -12,6 +12,7 @@
 #include "native32.h"
 #include "nfs_runtime.h"
 #include "nfs_log.h"
+#include "blur_vpad.h"
 
 #define ARG(i) (*(uint32_t *)(uintptr_t)(g_esp + 4 + 4 * (i)))
 #define RET(v, nargs) do { g_eax = (uint32_t)(v); g_esp += 4 + 4 * (nargs); } while (0)
@@ -160,7 +161,68 @@ static void shim_OpenMutexA(void) {
     RET((uint32_t)(uintptr_t)h, 3);
 }
 
+/* ---- XInput: virtual pad 0 (runtime/common/blur_vpad.c) ----
+ * Off by default: every call goes to the real xinput1_3. BLUR_PAD=<script>
+ * (test harness) makes pad 0 virtual and scripted, so menus can be driven
+ * without focus and without touching the user's keyboard or pad. */
+typedef DWORD (WINAPI *xinput_fn)(DWORD, void *);
+static xinput_fn real_xinput(int ord) {
+    static HMODULE h;
+    if (!h) h = LoadLibraryA("XINPUT1_3.dll");
+    return h ? (xinput_fn)GetProcAddress(h, (LPCSTR)(uintptr_t)ord) : NULL;
+}
+static DWORD g_pad_t0;
+static void pad_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("BLUR_PAD");
+    if (s && *s) {
+        int n = blur_vpad_script_load(s);
+        g_pad_t0 = GetTickCount();
+        NFS_LOG(WIN32, "BLUR_PAD: %d scripted steps on virtual pad 0%s", n, n < 0 ? " (syntax error)" : "");
+    }
+}
+
+/* DWORD XInputGetState(index, XINPUT_STATE *) */
+static void shim_XInputGetState(void) {
+    pad_init();
+    DWORD idx = ARG(0);
+    uint8_t *st = (uint8_t *)(uintptr_t)ARG(1);
+    if (idx == 0 && blur_vpad_enabled() && st) {
+        blur_vpad_state s;
+        blur_vpad_script_tick(GetTickCount() - g_pad_t0);
+        uint32_t packet = blur_vpad_get(&s);
+        static uint16_t s_last;
+        if (s.buttons != s_last) {
+            NFS_LOG(WIN32, "virtual pad 0: buttons %04X lt %u rt %u lx %d ly %d at %lu ms", s.buttons, s.lt, s.rt,
+                    s.lx, s.ly, GetTickCount() - g_pad_t0);
+            s_last = s.buttons;
+        }
+        memcpy(st, &packet, 4);
+        memcpy(st + 4, &s.buttons, 2);
+        st[6] = s.lt; st[7] = s.rt;
+        memcpy(st + 8, &s.lx, 2); memcpy(st + 10, &s.ly, 2);
+        memcpy(st + 12, &s.rx, 2); memcpy(st + 14, &s.ry, 2);
+        RET(ERROR_SUCCESS, 2);
+        return;
+    }
+    xinput_fn f = real_xinput(2);
+    RET(f ? f(idx, st) : ERROR_DEVICE_NOT_CONNECTED, 2);
+}
+
+/* DWORD XInputSetState(index, XINPUT_VIBRATION *) */
+static void shim_XInputSetState(void) {
+    pad_init();
+    DWORD idx = ARG(0);
+    if (idx == 0 && blur_vpad_enabled()) { RET(ERROR_SUCCESS, 2); return; }
+    xinput_fn f = real_xinput(3);
+    RET(f ? f(idx, (void *)(uintptr_t)ARG(1)) : ERROR_DEVICE_NOT_CONNECTED, 2);
+}
+
 native32_shim_t g_blur_shims[] = {
+    { "XINPUT1_3.dll#2", shim_XInputGetState, 0 },
+    { "XINPUT1_3.dll#3", shim_XInputSetState, 0 },
     { "CreateMutexA", shim_CreateMutexA, 0 },
     { "OpenMutexA", shim_OpenMutexA, 0 },
     { "exit", shim_exit, 0 },
