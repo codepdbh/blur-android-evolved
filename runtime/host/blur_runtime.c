@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "recomp_types.h"
 #include "recomp_trace.h"
 #include "native32.h"
@@ -62,6 +63,20 @@ void nfs_report(const char *why, const void *host_ctx) {
             GetModuleFileNameA(m, mod, sizeof mod);
         out(f, "host EIP    : %08X in %s (+0x%X)", c->Eip, mod,
             m ? c->Eip - (DWORD)(uintptr_t)m : 0);
+        out(f, "host regs   : EAX=%08X EBX=%08X ECX=%08X EDX=%08X ESI=%08X EDI=%08X EBP=%08X ESP=%08X",
+            c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+        for (int i = -8; i < 24; i++) {
+            uint32_t a = c->Esp + 4u * i;
+            if (!readable(a, 4)) continue;
+            uint32_t v = *(uint32_t *)(uintptr_t)a;
+            char vm[MAX_PATH] = "";
+            HMODULE vmod = NULL;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(uintptr_t)v, &vmod) && vmod) {
+                GetModuleFileNameA(vmod, vm, sizeof vm);
+            }
+            out(f, "  host %s%08X  %08X %s", i == 0 ? ">" : " ", a, v, vm);
+        }
     }
     out(f, "guest regs  : EAX=%08X EBX=%08X ECX=%08X EDX=%08X", g_eax, g_ebx, g_ecx, g_edx);
     out(f, "              ESI=%08X EDI=%08X EBP=%08X ESP=%08X", g_esi, g_edi, g_ebp, g_esp);
@@ -93,6 +108,7 @@ void nfs_report(const char *why, const void *host_ctx) {
             n ? n : "?", r->from, r->a0, r->a1, r->a2, r->done ? "" : "(running) ", r->ret);
     }
     recomp_dump_trace(why);
+    recomp_trace_flush();
     out(f, "==== end (written to %s) ====", f ? path : "(no file)");
     if (f) fclose(f);
     nfs_log_flush();
@@ -134,7 +150,9 @@ static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) {
     int fatal = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
                 code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW ||
                 code == EXCEPTION_PRIV_INSTRUCTION || code == STATUS_HEAP_CORRUPTION;
-    int ours = (pc >= g_host_lo && pc < g_host_hi) || native32_in_guest(pc);
+    static int report_all = -1;
+    if (report_all < 0) report_all = getenv("BLUR_REPORT_ALL") != NULL;
+    int ours = (pc >= g_host_lo && pc < g_host_hi) || native32_in_guest(pc) || report_all;
     if (fatal && ours) {
         char why[256];
         if (code == EXCEPTION_ACCESS_VIOLATION)
