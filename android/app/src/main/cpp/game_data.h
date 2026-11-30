@@ -6,11 +6,11 @@
 #include <stdexcept>
 #include <android/log.h>
 
-constexpr const char* kGameRoot = "/storage/emulated/0/nfsmw";
+constexpr const char* kGameRoot = "/storage/emulated/0/blur";
 inline void checkGameData() {
     const std::string root(kGameRoot);
     FILE* exe = std::fopen((root + "/speed.exe").c_str(), "rb");
-    if (!exe) throw std::runtime_error("Cannot read Internal storage/nfsmw/speed.exe; check files and storage permission");
+    if (!exe) throw std::runtime_error("Cannot read Internal storage/blur/Blur.exe; check files and storage permission");
     unsigned char magic[2]{};
     const size_t read = std::fread(magic, 1, 2, exe);
     std::fclose(exe);

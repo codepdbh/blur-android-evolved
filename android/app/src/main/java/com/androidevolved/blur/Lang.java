@@ -14,7 +14,7 @@ final class Lang {
     static final String ES = "es", EN = "en", PT = "pt";
     /** {code, flag, name}, in the order of the picker. */
     static final String[][] CHOICES = {{ES, "🇪🇸", "Español"}, {EN, "🇬🇧", "English"}, {PT, "🇧🇷", "Português"}};
-    private static final String PREFS = "nfsmw_launcher", KEY = "launcher_language";
+    private static final String PREFS = "blur_launcher", KEY = "launcher_language";
     private static String current;
     private static final HashMap<String, String[]> TEXTS = new HashMap<>();
 
@@ -79,24 +79,29 @@ final class Lang {
         add("PC · recompilado de forma nativa para Android", "PC · natively recompiled for Android", "PC · recompilado nativamente para Android");
         add("ARCHIVOS DEL JUEGO", "GAME FILES", "ARQUIVOS DO JOGO");
         add("JUGAR", "PLAY", "JOGAR");
-        add("Permitir acceso a memoria interna/nfsmw", "Allow access to internal storage/nfsmw", "Permitir acesso ao armazenamento interno/nfsmw");
+        add("Permitir acceso a memoria interna/blur", "Allow access to internal storage/blur", "Permitir acesso ao armazenamento interno/blur");
         add("OPCIONES", "OPTIONS", "OPÇÕES");
         add("Se aplican al pulsar JUGAR.", "Applied when you press PLAY.", "Aplicadas ao tocar em JOGAR.");
         add("Carpetas del juego", "Game folders", "Pastas do jogo");
         add("Faltan carpetas: %s", "Missing folders: %s", "Pastas faltando: %s");
         add(" · opcional", " · optional", " · opcional");
-        add("Permite el acceso a archivos para leer memoria interna/nfsmw.",
-                "Allow file access so the launcher can read internal storage/nfsmw.",
-                "Permita o acesso aos arquivos para ler o armazenamento interno/nfsmw.");
-        add("Memoria interna/nfsmw", "Internal storage/nfsmw", "Armazenamento interno/nfsmw");
-        add("Copia los archivos de tu juego en memoria interna/nfsmw.", "Copy your game files to internal storage/nfsmw.",
-                "Copie os arquivos do seu jogo para o armazenamento interno/nfsmw.");
-        add("Copia los archivos de tu juego (Speed.exe y sus carpetas) dentro de:\n%s",
-                "Copy your game files (Speed.exe and its folders) into:\n%s",
-                "Copie os arquivos do seu jogo (Speed.exe e suas pastas) para dentro de:\n%s");
-        add("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/nfsmw.",
-                "The files are inside \"%s\": move its contents directly into internal storage/nfsmw.",
-                "Os arquivos estão em \"%s\": mova o conteúdo diretamente para o armazenamento interno/nfsmw.");
+        add("Permite el acceso a archivos para leer memoria interna/blur.",
+                "Allow file access so the launcher can read internal storage/blur.",
+                "Permita o acesso aos arquivos para ler o armazenamento interno/blur.");
+        add("Memoria interna/blur", "Internal storage/blur", "Armazenamento interno/blur");
+        add("Faltan cache/root.pak o cache/gamedata.pak", "cache/root.pak or cache/gamedata.pak is missing",
+                "Faltam cache/root.pak ou cache/gamedata.pak");
+        add("Falta d3dx9_42.dll (Windows/SysWOW64)", "d3dx9_42.dll is missing (Windows/SysWOW64)",
+                "Falta d3dx9_42.dll (Windows/SysWOW64)");
+        add("No se encontraron idiomas.", "No languages found.", "Nenhum idioma encontrado.");
+        add("Copia los archivos de tu juego en memoria interna/blur.", "Copy your game files to internal storage/blur.",
+                "Copie os arquivos do seu jogo para o armazenamento interno/blur.");
+        add("Copia los archivos de tu juego (Blur.exe y sus carpetas) dentro de:\n%s",
+                "Copy your game files (Blur.exe and its folders) into:\n%s",
+                "Copie os arquivos do seu jogo (Blur.exe e suas pastas) para dentro de:\n%s");
+        add("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/blur.",
+                "The files are inside \"%s\": move its contents directly into internal storage/blur.",
+                "Os arquivos estão em \"%s\": mova o conteúdo diretamente para o armazenamento interno/blur.");
         add("Falta LANGUAGES/<idioma>.bin", "LANGUAGES/<language>.bin is missing", "Falta LANGUAGES/<idioma>.bin");
         add("Driver Vulkan", "Vulkan driver", "Driver Vulkan");
         add("Del sistema", "System", "Do sistema");
@@ -109,8 +114,8 @@ final class Lang {
         add("Versión %s", "Version %s", "Versão %s");
         add("Reportar un problema", "Report a problem", "Reportar um problema");
         add("Log completo a GitHub", "Full log to GitHub", "Log completo para o GitHub");
-        add("No se encontraron idiomas en memoria interna/nfsmw/LANGUAGES.", "No languages found in internal storage/nfsmw/LANGUAGES.",
-                "Nenhum idioma encontrado em armazenamento interno/nfsmw/LANGUAGES.");
+        add("No se encontraron idiomas en memoria interna/blur/LANGUAGES.", "No languages found in internal storage/blur/LANGUAGES.",
+                "Nenhum idioma encontrado em armazenamento interno/blur/LANGUAGES.");
         add("Aceptar", "OK", "OK");
         add("Cancelar", "Cancel", "Cancelar");
         add("Guardar", "Save", "Salvar");
@@ -249,9 +254,9 @@ final class Lang {
         add("Hasta 40 caracteres: letras sin tildes, números y . , - _ @ + ! # $ % & * ( ) = ? / ; :",
                 "Up to 40 characters: letters without accents, digits and . , - _ @ + ! # $ % & * ( ) = ? / ; :",
                 "Até 40 caracteres: letras sem acentos, números e . , - _ @ + ! # $ % & * ( ) = ? / ; :");
-        add("Permite acceso a archivos para leer la carpeta nfsmw de la memoria interna",
-                "Allow file access to read the nfsmw folder in internal storage",
-                "Permita o acesso aos arquivos para ler a pasta nfsmw do armazenamento interno");
+        add("Permite acceso a archivos para leer la carpeta blur de la memoria interna",
+                "Allow file access to read the blur folder in internal storage",
+                "Permita o acesso aos arquivos para ler a pasta blur do armazenamento interno");
         add("Controles del juego", "Game controls", "Controles do jogo");
         add("RESTABLECER", "RESET", "REDEFINIR");
         add("GUARDAR", "SAVE", "SALVAR");

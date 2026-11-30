@@ -1,20 +1,20 @@
-std::string guestWorkingDirectory="C:\\nfsmw";
+std::string guestWorkingDirectory="C:\\blur";
 void logicalDrives(){ret(4,0);}
 void driveType(){auto path=lower(guestString(arg(0)));ret(path.empty()||path.rfind("c:",0)==0?3:1,1);}
 uint32_t fileError(){switch(errno){case ENOENT:return 2;case EACCES:case EPERM:return 5;case EEXIST:return 80;case ENOSPC:return 112;case EBADF:return 6;default:return 1;}}
 std::filesystem::path gamePath(std::string guest){
     std::replace(guest.begin(),guest.end(),'\\','/');auto normalized=lower(guest);
-    if(normalized=="c:/nfsmw")guest.clear();
-    else if(normalized.rfind("c:/nfsmw/",0)==0)guest=guest.substr(9);
+    if(normalized=="c:/blur")guest.clear();
+    else if(normalized.rfind("c:/blur/",0)==0)guest=guest.substr(8);
     else if(guest.find(':')!=std::string::npos||guest.rfind("//",0)==0){
         // Outside the game folder (Most Wanted probes C:\bin.dat): a sandbox under
-        // nfsmw/_outside, so a read finds nothing, as on a PC without the file.
+        // blur/_outside, so a read finds nothing, as on a PC without the file.
         std::string flat;for(char c:guest)flat+=(c==':'||c=='/')?'_':c;
         static unsigned logged=0;if(++logged<=8)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest path outside the game folder: %s -> _outside/%s",guest.c_str(),flat.c_str());
         return std::filesystem::path(hostGameRoot)/"_outside"/flat;
     }
-    else {if(!guest.empty()&&guest.front()=='/')guest.erase(0,1);else{auto current=guestWorkingDirectory.substr(8);std::replace(current.begin(),current.end(),'\\','/');if(!current.empty())guest=current+"/"+guest;}}
-    auto relative=std::filesystem::path(guest).lexically_normal();for(const auto& part:relative)if(part=="..")throw GuestStop("Guest path leaves nfsmw: "+guest);
+    else {if(!guest.empty()&&guest.front()=='/')guest.erase(0,1);else{auto current=guestWorkingDirectory.substr(7);std::replace(current.begin(),current.end(),'\\','/');if(!current.empty())guest=current+"/"+guest;}}
+    auto relative=std::filesystem::path(guest).lexically_normal();for(const auto& part:relative)if(part=="..")throw GuestStop("Guest path leaves the game folder: "+guest);
     auto result=std::filesystem::path(hostGameRoot);
     for(const auto& part:relative){if(part==".")continue;std::error_code error;bool found=false;
         for(auto& entry:std::filesystem::directory_iterator(result,error))if(lower(entry.path().filename().string())==lower(part.string())){result=entry.path();found=true;break;}
@@ -24,14 +24,21 @@ std::filesystem::path gamePath(std::string guest){
     auto check=resolved.lexically_relative(root);for(const auto& part:check)if(part=="..")throw GuestStop("Guest symlink leaves data root");return resolved;
 }
 std::map<uint32_t,int> fileHandles;uint32_t nextFileHandle=0xf0060000;
-// The game skips its CD-drive check when the game folder holds a file named
-// "foobar" (its developer switch, 0x0057CAC0("foobar")). Copies made without
-// it showed the insert-disc MessageBoxA. Present it as an empty file when absent.
-bool discCheckSwitch(const std::filesystem::path& path){
-    std::error_code error;
-    return lower(path.filename().string())=="foobar"&&!std::filesystem::exists(path,error)&&
-        std::filesystem::weakly_canonical(path.parent_path())==std::filesystem::weakly_canonical(hostGameRoot);
+// Blur's UI language: at startup (0x0073D2B2) the game probes "<Language>.txt"
+// in its folder for 14 names and uses the first that exists. The launcher's
+// choice is presented as the only marker: the chosen one reads as an empty
+// file, every other marker (including the player's own Spanish.txt) as absent.
+// The player's files are not touched. Returns 1 present, -1 hidden, 0 normal.
+int languageMarker(const std::filesystem::path& path){
+    static const char* const markers[]={"english.txt","french.txt","italian.txt","german.txt","spanish.txt",
+        "dutch.txt","swedish.txt","danish.txt","norwegian.txt","finnish.txt","polish.txt","russian.txt",
+        "portuguese.txt","japanese.txt"};
+    auto name=lower(path.filename().string());
+    if(std::find_if(std::begin(markers),std::end(markers),[&](const char* m){return name==m;})==std::end(markers))return 0;
+    if(std::filesystem::weakly_canonical(path.parent_path())!=std::filesystem::weakly_canonical(hostGameRoot))return 0;
+    return name==lower(guestLanguage)+".txt"?1:-1;
 }
+bool discCheckSwitch(const std::filesystem::path& path){return languageMarker(path)>0;}
 bool closeGuestFile(uint32_t handle){auto file=fileHandles.find(handle);if(file==fileHandles.end())return false;::close(file->second);fileHandles.erase(file);return true;}
 void fileType(){
     uint32_t handle=arg(0);
@@ -42,7 +49,7 @@ void fileType(){
 void longPath(){
     auto path=gamePath(guestString(arg(0)));std::error_code error;if(!std::filesystem::exists(path,error)){lastError=2;ret(0,3);return;}
     auto relative=path.lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
-    std::string result="C:\\nfsmw";if(relative!="."&&!relative.empty())result+="\\"+relative;std::replace(result.begin(),result.end(),'/','\\');
+    std::string result="C:\\blur";if(relative!="."&&!relative.empty())result+="\\"+relative;std::replace(result.begin(),result.end(),'/','\\');
     if(arg(2)<=result.size()){ret(result.size()+1,3);return;}std::memcpy(ptr(arg(1),result.size()+1),result.c_str(),result.size()+1);ret(result.size(),3);
 }
 void createFile(){
@@ -50,6 +57,7 @@ void createFile(){
     if(flags&0x40000000u)throw GuestStop("Overlapped CreateFile requires asynchronous file service");
     int options=access&0x40000000u?(access&0x80000000u?O_RDWR:O_WRONLY):O_RDONLY;
     switch(disposition){case 1:options|=O_CREAT|O_EXCL;break;case 2:options|=O_CREAT|O_TRUNC;break;case 3:break;case 4:options|=O_CREAT;break;case 5:options|=O_TRUNC;break;default:lastError=87;ret(UINT32_MAX,7);return;}
+    if(languageMarker(path)<0){lastError=2;ret(UINT32_MAX,7);return;}
     bool existed=std::filesystem::exists(path);
     int descriptor=disposition==3&&!(access&0x40000000u)&&discCheckSwitch(path) ? ::open("/dev/null",O_RDONLY|O_CLOEXEC) : ::open(path.c_str(),options|O_CLOEXEC,0600);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest file %s access=%x disposition=%u",path.filename().string().c_str(),access,disposition);
@@ -100,7 +108,7 @@ void setEndOfFile(){auto file=fileHandles.find(arg(0));if(file==fileHandles.end(
     auto position=::lseek(file->second,0,SEEK_CUR);if(position<0||::ftruncate(file->second,position)){lastError=fileError();ret(0,1);return;}ret(1,1);
 }
 void fileSize(){auto file=fileHandles.find(arg(0));struct stat status{};if(file==fileHandles.end()){lastError=6;ret(UINT32_MAX,2);return;}if(fstat(file->second,&status)){lastError=fileError();ret(UINT32_MAX,2);return;}uint64_t size=status.st_size;if(arg(1))write32(arg(1),size>>32);lastError=0;ret(size,2);}
-void fileAttributes(){auto path=gamePath(guestString(arg(0)));struct stat status{};if(discCheckSwitch(path)){ret(0x20,1);return;}if(stat(path.c_str(),&status)){lastError=fileError();ret(UINT32_MAX,1);return;}ret(S_ISDIR(status.st_mode)?0x10:0x20,1);}
+void fileAttributes(){auto path=gamePath(guestString(arg(0)));struct stat status{};if(discCheckSwitch(path)){ret(0x20,1);return;}if(languageMarker(path)<0){lastError=2;ret(UINT32_MAX,1);return;}if(stat(path.c_str(),&status)){lastError=fileError();ret(UINT32_MAX,1);return;}ret(S_ISDIR(status.st_mode)?0x10:0x20,1);}
 void setFilePointer(){
     auto file=fileHandles.find(arg(0));if(file==fileHandles.end()){lastError=6;ret(UINT32_MAX,4);return;}
     uint32_t method=arg(3),high=arg(2);if(method>2){lastError=87;ret(UINT32_MAX,4);return;}
@@ -116,7 +124,7 @@ void shellFolderPath(){
     *static_cast<char*>(ptr(out,1))=0;
     if(arg(2)||arg(3)>1||(folder&~0xc0ffu)){ret(0x80070057u,5);return;}
     std::string suffix;switch(folder&0xff){case 0x1c:suffix="AppData\\Local";break;case 0x1a:suffix="AppData\\Roaming";break;case 5:suffix="Documents";break;default:ret(0x80070057u,5);return;}
-    std::string logical="C:\\nfsmw\\"+suffix;auto path=gamePath(logical);std::error_code error;
+    std::string logical="C:\\blur\\"+suffix;auto path=gamePath(logical);std::error_code error;
     if(folder&0x8000)std::filesystem::create_directories(path,error);
     if(error){ret(0x80070005u,5);return;}
     if(!(folder&0x4000)&&!std::filesystem::is_directory(path,error)){ret(0x80070003u,5);return;}
@@ -154,7 +162,7 @@ void findFirstFile(){
     for(auto& entry:std::filesystem::directory_iterator(directory,error)){
         if(!filePatternMatches(pattern,entry.path().filename().string()))continue;
         // Apply the same containment check used for ordinary file opens.
-        auto logical="C:/nfsmw/"+entry.path().lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
+        auto logical="C:/blur/"+entry.path().lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
         gamePath(logical);search.paths.push_back(entry.path());
     }
     if(error){lastError=error==std::errc::no_such_file_or_directory?3:5;ret(UINT32_MAX,2);return;}
@@ -174,7 +182,7 @@ void createDirectory(){if(arg(1))throw GuestStop("CreateDirectory security attri
 void fullPathName(){
     auto requested=guestString(arg(0));if(requested.empty()){lastError=123;ret(0,4);return;}
     auto path=gamePath(requested);auto relative=path.lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
-    std::string logical="C:\\nfsmw";if(relative!="."&&!relative.empty())logical+="\\"+relative;
+    std::string logical="C:\\blur";if(relative!="."&&!relative.empty())logical+="\\"+relative;
     std::replace(logical.begin(),logical.end(),'/','\\');if(requested.back()=='/'||requested.back()=='\\')logical+='\\';
     uint32_t capacity=arg(1),out=arg(2),part=arg(3);if(capacity<=logical.size()){ret(uint32_t(logical.size()+1),4);return;}
     if(!out||!memory->writable(out,logical.size()+1)||(part&&!memory->writable(part,4))){lastError=87;ret(0,4);return;}

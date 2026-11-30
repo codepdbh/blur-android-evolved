@@ -124,3 +124,13 @@ determined during bring-up.
 * `d3dx9_42.dll` (and `D3DCompiler_42.dll` if D3DX loads it) from the user's
   Windows `SysWOW64` — DirectX June 2010 runtime.
 * `binkw32.dll` — already in the game folder.
+
+## Language selection (for the EN/ES switch requirement)
+
+At startup a routine around `0x0073D2B2` walks a table of 14 language names
+(`English`, `Spanish`, ... at `0x00EA147C..0x00EA1500`), formats `"%s.txt"`
+(`0x00EA1D20`) for each, and asks the engine file system (`0x004FDA30`,
+vtable slot +8) whether that file exists. The first hit is the UI language
+index. The port therefore selects the language without touching the user's
+files: the virtual file layer reports only the marker chosen in the launcher
+(or in the in-game overlay, which restarts the game process) as existing.

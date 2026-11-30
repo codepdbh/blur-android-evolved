@@ -41,6 +41,25 @@ class Lifter(BaseLifter):
                     "  else { RECOMP_REGS_IN(); eax = blur_setjmp_value(); }",
                     "  RECOMP_FLAGS_IN(); }",
                 ]
+        if insn.mnemonic in ('repz ret', 'rep ret'):
+            # AMD's two-byte return: the prefix has no effect.
+            insn.mnemonic = 'ret'
+            return super()._lift_instruction(insn)
+        if insn.mnemonic in ('bsf', 'bsr') and insn.operands and len(insn.operands) == 2 \
+                and insn.operands[0].size == 4:
+            # Bit scans (absent from lift32). ZF=1 and the destination is left
+            # unchanged when the source is zero (what every x86 we target does);
+            # otherwise ZF=0 and the destination is the lowest/highest set bit.
+            ops = insn.operands
+            src = self._fmt_read(ops[1])
+            if insn.mnemonic == 'bsf':
+                scan = "uint32_t _i = 0; while (!((_s >> _i) & 1u)) _i++;"
+            else:
+                scan = "uint32_t _i = 31; while (!(_s >> _i)) _i--;"
+            self._flag_state = None
+            return [f"{{ uint32_t _s = {src}; if (_s) {{ {scan} {self._fmt_write(ops[0], '_i')}; _flag_a = 0u; }} "
+                    f"else {{ _flag_a = 0x40u; }} _flag_b = 0; _cf = 0; _flag_k = FK_EFLAGS; }} "
+                    f"/* 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str} */"]
         if insn.mnemonic not in {'fcom', 'fcomp', 'fcompp',
                                  'fucom', 'fucomp', 'fucompp', 'ftst'}:
             return super()._lift_instruction(insn)

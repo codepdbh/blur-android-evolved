@@ -48,7 +48,7 @@ final class GameOptions {
                     new String[] {"Como teclado · compatible", "Joystick DirectInput · analógico, experimental"}),
     };
 
-    private static final String PREFS = "nfsmw_game";
+    private static final String PREFS = "blur_game";
 
     private GameOptions() {}
 
@@ -86,7 +86,7 @@ final class GameOptions {
 
     /** The game's language folder name (LANGUAGES/<file>.bin) chosen in the launcher. */
     static String language(Context context) {
-        return prefs(context).getString(LANGUAGE, "Spanish");
+        return prefs(context).getString(LANGUAGE, "English");
     }
 
     /** Render size for the selected resolution on a display of width × height (landscape). */
