@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.20)
+project(BlurRecompiled C)
+# Windows validation host: MSVC x86, guest image mapped 1:1 (pcrecomp native32).
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+  message(FATAL_ERROR "The Windows validation host requires MSVC x86")
+endif()
+set(PCRECOMP "${CMAKE_SOURCE_DIR}/work/pcrecomp" CACHE PATH "pcrecomp with the NFS patch series (branch blur-patched)")
+set(NFS_CORE "${CMAKE_SOURCE_DIR}/references/nfsu2-recompiled" CACHE PATH "Read-only Underground 2 infrastructure")
+set(RT "${PCRECOMP}/runtime")
+set(GEN "${CMAKE_SOURCE_DIR}/recomp/gen")
+file(GLOB GENERATED CONFIGURE_DEPENDS "${GEN}/recomp_*.c")
+if(NOT GENERATED)
+  message(FATAL_ERROR "Generate the Blur catalog and lift first (scripts/README in BUILD.md)")
+endif()
+set(INCLUDES "${CMAKE_SOURCE_DIR}/runtime/common" "${RT}/recomp32" "${RT}/native32" "${RT}/hybrid" "${NFS_CORE}/src/runtime" "${NFS_CORE}/src/platform" "${GEN}")
+set(DEFINITIONS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL RECOMP_NATIVE_RANGE _CRT_SECURE_NO_WARNINGS)
+add_library(blur_generated OBJECT ${GENERATED})
+target_include_directories(blur_generated PRIVATE ${INCLUDES})
+target_compile_definitions(blur_generated PRIVATE ${DEFINITIONS})
+target_compile_options(blur_generated PRIVATE /O1 /w /bigobj /GS- /fp:precise)
+# Reuse the generic observers and shims of the Underground 2 port without
+# modifying it: copy at configure time with this game's identity.
+set(SHARED_SOURCES)
+foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/native_range.c src/platform/nfs_log.c src/shims/win32_shims.c)
+  file(READ "${NFS_CORE}/${relative}" source)
+  string(REPLACE "SPEED2.EXE" "BLUR.EXE" source "${source}")
+  string(REPLACE "\"SPEED2\"" "\"BLUR\"" source "${source}")
+  string(REPLACE "NFSU2" "BLUR" source "${source}")
+  get_filename_component(name "${relative}" NAME)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/shared/${name}" "${source}")
+  list(APPEND SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/shared/${name}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_CORE}/${relative}")
+endforeach()
+add_executable(Blur-Recompiled
+  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/overrides.c runtime/host/blur_shims.c runtime/common/blur_setjmp.c
+  ${SHARED_SOURCES} "${RT}/native32/native32.c"
+  "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
+  $<TARGET_OBJECTS:blur_generated>)
+target_include_directories(Blur-Recompiled PRIVATE ${INCLUDES})
+target_compile_definitions(Blur-Recompiled PRIVATE ${DEFINITIONS})
+target_compile_options(Blur-Recompiled PRIVATE /O2 /W3 /Zi)
+target_link_options(Blur-Recompiled PRIVATE /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
+target_link_libraries(Blur-Recompiled PRIVATE kernel32 user32 winmm dbghelp ws2_32)

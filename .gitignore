@@ -1,0 +1,28 @@
+# Original game files (user-supplied, never committed)
+/blur/
+*.exe
+*.dll
+*.pak
+*.sig
+*.bik
+*.level*
+# Read-only reference checkouts
+/references/
+# Local analysis, generated code, builds, logs
+/work/
+/build/
+/build-*/
+/recomp/gen/
+/artifacts/android/*.apk
+/artifacts/android/*.aab
+*.log
+*.pdb
+*.obj
+__pycache__/
+.gradle/
+local.properties
+android/**/build/
+android/**/.cxx/
+*.keystore
+*.jks
+# icon source kept in repo is allowed

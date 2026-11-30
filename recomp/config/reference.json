@@ -1,0 +1,11 @@
+{
+  "game": "Blur (2010), PC retail, Bizarre Creations / Activision",
+  "executable": "Blur.exe",
+  "sha256": "6832d82378a6e857515d4294788dcfdae913d78e8cad5c5fe74fbbec17824594",
+  "image_base": "0x00400000",
+  "oep": "0x00d44515",
+  "wrapper_entry": "0x01fc9000",
+  "size_of_image": "0x01cce000",
+  "notes": "Post-unwrap SecuROM 7.42 image with .8thSin section; see docs/BLUR_BINARY_REPORT.md",
+  "source_directory": "blur"
+}
