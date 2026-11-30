@@ -90,6 +90,71 @@ static void shim_MapViewOfFile(void) {
     RET((uint32_t)(uintptr_t)p, 5);
 }
 
+/* ---- wide-char file system and special folders (FILE log), pass-through ----
+ * The save system uses these (profiles, autosave); CreateFileA alone did
+ * not show it. Each call is logged with its result and the error. */
+static void log_w(const char *what, const wchar_t *path, uint32_t r, DWORD err) {
+    char p[300];
+    WideCharToMultiByte(CP_UTF8, 0, path ? path : L"(null)", -1, p, sizeof p, NULL, NULL);
+    NFS_LOG(FILE, "%s(\"%s\") -> %08X err %lu", what, p, r, err);
+}
+
+/* HANDLE CreateFileW(name, access, share, sa, disp, flags, template) */
+static void shim_CreateFileW(void) {
+    const wchar_t *n = (const wchar_t *)(uintptr_t)ARG(0);
+    HANDLE h = CreateFileW(n, ARG(1), ARG(2), (LPSECURITY_ATTRIBUTES)(uintptr_t)ARG(3), ARG(4), ARG(5),
+                           (HANDLE)(uintptr_t)ARG(6));
+    DWORD err = GetLastError();
+    char what[64];
+    snprintf(what, sizeof what, "CreateFileW[acc %08X disp %u]", ARG(1), ARG(4));
+    log_w(what, n, (uint32_t)(uintptr_t)h, h == INVALID_HANDLE_VALUE ? err : 0);
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)h, 7);
+}
+
+/* HANDLE FindFirstFileW(pattern, WIN32_FIND_DATAW *) */
+static void shim_FindFirstFileW(void) {
+    const wchar_t *n = (const wchar_t *)(uintptr_t)ARG(0);
+    HANDLE h = FindFirstFileW(n, (LPWIN32_FIND_DATAW)(uintptr_t)ARG(1));
+    DWORD err = GetLastError();
+    log_w("FindFirstFileW", n, (uint32_t)(uintptr_t)h, h == INVALID_HANDLE_VALUE ? err : 0);
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)h, 2);
+}
+
+/* BOOL CreateDirectoryW(path, sa) */
+static void shim_CreateDirectoryW(void) {
+    const wchar_t *n = (const wchar_t *)(uintptr_t)ARG(0);
+    BOOL ok = CreateDirectoryW(n, (LPSECURITY_ATTRIBUTES)(uintptr_t)ARG(1));
+    DWORD err = GetLastError();
+    log_w("CreateDirectoryW", n, ok, ok ? 0 : err);
+    SetLastError(err);
+    RET(ok, 2);
+}
+
+/* DWORD GetFileAttributesW(path) */
+static void shim_GetFileAttributesW(void) {
+    const wchar_t *n = (const wchar_t *)(uintptr_t)ARG(0);
+    DWORD a = GetFileAttributesW(n);
+    DWORD err = GetLastError();
+    log_w("GetFileAttributesW", n, a, a == INVALID_FILE_ATTRIBUTES ? err : 0);
+    SetLastError(err);
+    RET(a, 1);
+}
+
+/* BOOL SHGetSpecialFolderPathW(hwnd, out, csidl, create) */
+static void shim_SHGetSpecialFolderPathW(void) {
+    typedef BOOL (WINAPI *fn_t)(HWND, LPWSTR, int, BOOL);
+    static fn_t real;
+    if (!real) real = (fn_t)GetProcAddress(LoadLibraryA("SHELL32.dll"), "SHGetSpecialFolderPathW");
+    wchar_t *out = (wchar_t *)(uintptr_t)ARG(1);
+    BOOL ok = real ? real((HWND)(uintptr_t)ARG(0), out, (int)ARG(2), ARG(3)) : FALSE;
+    char what[64];
+    snprintf(what, sizeof what, "SHGetSpecialFolderPathW[csidl %u]", ARG(2));
+    log_w(what, ok ? out : NULL, ok, 0);
+    RET(ok, 4);
+}
+
 /* ---- process exit, logged with who asked (BOOT log), pass-through ---- */
 static void log_exit_caller(const char *what, uint32_t code) {
     const uint32_t *sp = (const uint32_t *)(uintptr_t)g_esp;
@@ -234,5 +299,10 @@ native32_shim_t g_blur_shims[] = {
     { "ReadFile", shim_ReadFile, 0 },
     { "CreateFileMappingA", shim_CreateFileMappingA, 0 },
     { "MapViewOfFile", shim_MapViewOfFile, 0 },
+    { "CreateFileW", shim_CreateFileW, 0 },
+    { "FindFirstFileW", shim_FindFirstFileW, 0 },
+    { "CreateDirectoryW", shim_CreateDirectoryW, 0 },
+    { "GetFileAttributesW", shim_GetFileAttributesW, 0 },
+    { "SHGetSpecialFolderPathW", shim_SHGetSpecialFolderPathW, 0 },
 };
 int g_blur_nshims = sizeof g_blur_shims / sizeof g_blur_shims[0];
