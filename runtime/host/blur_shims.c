@@ -6,12 +6,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "recomp_types.h"
 #include "native32.h"
 #include "nfs_runtime.h"
 #include "nfs_log.h"
 
 #define ARG(i) (*(uint32_t *)(uintptr_t)(g_esp + 4 + 4 * (i)))
+#define RET(v, nargs) do { g_eax = (uint32_t)(v); g_esp += 4 + 4 * (nargs); } while (0)
 
 void blur_guest_longjmp(void);   /* runtime/common/blur_setjmp.c */
 
@@ -43,8 +46,131 @@ void blur_fatal(const char *why, uint32_t a, uint32_t b) {
     TerminateProcess(GetCurrentProcess(), 6);
 }
 
+/* ---- file reads (FILE log), pass-through ----
+ * The game reads its .pak archives with these; the log shows which reads
+ * happen, from which thread, and whether any fail. Capped so a long run does
+ * not flood the log: the first READ_LOG_MAX calls, then every failure. */
+#define READ_LOG_MAX 400
+static volatile LONG g_reads;
+
+/* BOOL ReadFile(h, buf, n, *read, overlapped) */
+static void shim_ReadFile(void) {
+    DWORD *got = (DWORD *)(uintptr_t)ARG(3);
+    BOOL ok = ReadFile((HANDLE)(uintptr_t)ARG(0), (void *)(uintptr_t)ARG(1), ARG(2), got,
+                       (LPOVERLAPPED)(uintptr_t)ARG(4));
+    DWORD err = GetLastError();
+    LONG n = InterlockedIncrement(&g_reads);
+    if (n <= READ_LOG_MAX || !ok)
+        NFS_LOG(FILE, "t%lu ReadFile(%08X, %08X, %u, ovl %08X) -> %d read %u%s err %lu", GetCurrentThreadId(),
+                ARG(0), ARG(1), ARG(2), ARG(4), ok, got ? *got : 0, n == READ_LOG_MAX ? " (log cap)" : "",
+                ok ? 0 : err);
+    SetLastError(err);
+    RET(ok, 5);
+}
+
+/* HANDLE CreateFileMappingA(h, sa, protect, sizehi, sizelo, name) */
+static void shim_CreateFileMappingA(void) {
+    HANDLE m = CreateFileMappingA((HANDLE)(uintptr_t)ARG(0), (LPSECURITY_ATTRIBUTES)(uintptr_t)ARG(1), ARG(2),
+                                  ARG(3), ARG(4), (const char *)(uintptr_t)ARG(5));
+    DWORD err = GetLastError();
+    NFS_LOG(FILE, "CreateFileMappingA(%08X, prot %X, size %X:%X, \"%s\") -> %p err %lu", ARG(0), ARG(2),
+            ARG(3), ARG(4), ARG(5) ? (const char *)(uintptr_t)ARG(5) : "", m, m ? 0 : err);
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)m, 6);
+}
+
+/* void *MapViewOfFile(m, access, offhi, offlo, n) */
+static void shim_MapViewOfFile(void) {
+    void *p = MapViewOfFile((HANDLE)(uintptr_t)ARG(0), ARG(1), ARG(2), ARG(3), ARG(4));
+    DWORD err = GetLastError();
+    NFS_LOG(FILE, "MapViewOfFile(%08X, %X, off %X:%X, %X) -> %p err %lu", ARG(0), ARG(1), ARG(2), ARG(3),
+            ARG(4), p, p ? 0 : err);
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)p, 5);
+}
+
+/* ---- process exit, logged with who asked (BOOT log), pass-through ---- */
+static void log_exit_caller(const char *what, uint32_t code) {
+    const uint32_t *sp = (const uint32_t *)(uintptr_t)g_esp;
+    NFS_LOG(BOOT, "%s(%u) t%lu from sub_%08X, ret %08X; stack %08X %08X %08X %08X %08X %08X %08X %08X",
+            what, code, GetCurrentThreadId(), g_cur_func, sp[0], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7],
+            sp[8], sp[9]);
+}
+
+/* void ExitProcess(code) */
+static void shim_ExitProcess(void) {
+    log_exit_caller("ExitProcess", ARG(0));
+    ExitProcess(ARG(0));
+}
+
+/* BOOL TerminateProcess(h, code) */
+static void shim_TerminateProcess(void) {
+    HANDLE h = (HANDLE)(uintptr_t)ARG(0);
+    if (h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId())
+        log_exit_caller("TerminateProcess", ARG(1));
+    RET(TerminateProcess(h, ARG(1)), 2);
+}
+
+/* cdecl void exit(code) / _exit(code) (MSVCR90): logged, then the real CRT
+ * call, which runs the CRT's atexit table as the original does. */
+static void shim_exit(void) {
+    typedef void (__cdecl *exit_t)(int);
+    static exit_t real;
+    log_exit_caller("exit", ARG(0));
+    if (!real) real = (exit_t)GetProcAddress(GetModuleHandleA("MSVCR90.dll"), "exit");
+    real ? real((int)ARG(0)) : ExitProcess(ARG(0));
+}
+static void shim__exit(void) {
+    log_exit_caller("_exit", ARG(0));
+    ExitProcess(ARG(0));
+}
+
+/* ---- single-instance mutex, optional test tag ----
+ * Blur refuses to start (WinMain returns 0) while a mutex "BlurMutex"
+ * exists. A test process that hangs in kernel teardown keeps it alive until
+ * the OS reaps it. BLUR_INSTANCE_TAG=<x> (test harness only, off by default)
+ * makes this host use "BlurMutex.<x>" so later test runs are not blocked;
+ * every other name, and the default behaviour, are untouched. */
+static const char *instance_mutex_name(const char *name, char *buf, size_t n) {
+    const char *tag = getenv("BLUR_INSTANCE_TAG");
+    if (!name || !tag || !*tag || strcmp(name, "BlurMutex")) return name;
+    snprintf(buf, n, "BlurMutex.%s", tag);
+    return buf;
+}
+
+/* HANDLE CreateMutexA(sa, initial_owner, name) */
+static void shim_CreateMutexA(void) {
+    char buf[96];
+    const char *name = instance_mutex_name((const char *)(uintptr_t)ARG(2), buf, sizeof buf);
+    HANDLE h = CreateMutexA((LPSECURITY_ATTRIBUTES)(uintptr_t)ARG(0), ARG(1), name);
+    DWORD err = GetLastError();
+    if (name) NFS_LOG(BOOT, "CreateMutexA(\"%s\") -> %p%s", name, h, err == ERROR_ALREADY_EXISTS ? " (already exists)" : "");
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)h, 3);
+}
+
+/* HANDLE OpenMutexA(access, inherit, name) */
+static void shim_OpenMutexA(void) {
+    char buf[96];
+    const char *name = instance_mutex_name((const char *)(uintptr_t)ARG(2), buf, sizeof buf);
+    HANDLE h = OpenMutexA(ARG(0), ARG(1), name);
+    DWORD err = GetLastError();
+    if (name) NFS_LOG(BOOT, "OpenMutexA(\"%s\") -> %p", name, h);
+    SetLastError(err);
+    RET((uint32_t)(uintptr_t)h, 3);
+}
+
 native32_shim_t g_blur_shims[] = {
+    { "CreateMutexA", shim_CreateMutexA, 0 },
+    { "OpenMutexA", shim_OpenMutexA, 0 },
+    { "exit", shim_exit, 0 },
+    { "_exit", shim__exit, 0 },
+    { "ExitProcess", shim_ExitProcess, 0 },
+    { "TerminateProcess", shim_TerminateProcess, 0 },
     { "RaiseException", shim_RaiseException, 0 },
     { "longjmp", shim_longjmp, 0 },
+    { "ReadFile", shim_ReadFile, 0 },
+    { "CreateFileMappingA", shim_CreateFileMappingA, 0 },
+    { "MapViewOfFile", shim_MapViewOfFile, 0 },
 };
 int g_blur_nshims = sizeof g_blur_shims / sizeof g_blur_shims[0];

@@ -136,7 +136,7 @@ void* guestThreadEntry(void* context){
         thread.exitCode=1;
         if(!stopRequested){guestThreadFault=error.what();NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest thread %u: %s",thread.id,error.what());}
     }catch(const std::exception& error){thread.exitCode=1;guestThreadFault=error.what();}
-    heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
+    guestTlsDetach(thread.tib);heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
     for(auto& value:mutexHandles)if(value.second->owner==thread.id){value.second->owner=0;value.second->depth=0;value.second->abandoned=true;}
     forgetThreadTrace();thread.done=true;currentGuestThread=nullptr;machineLease=nullptr;return nullptr;
 }
@@ -156,10 +156,10 @@ void createThread(){
     if(!recomp_lookup(thread->start)&&!recomp_lookup_manual(thread->start)&&!recomp_lookup_import(thread->start)){lastError=87;ret(0,6);return;}
     thread->stack=allocate(4u<<20);thread->tib=allocate(4096);
     write32(thread->tib,UINT32_MAX);write32(thread->tib+4,thread->stack+(4u<<20));write32(thread->tib+8,thread->stack);
-    write32(thread->tib+0x18,thread->tib);write32(thread->tib+0x20,1);write32(thread->tib+0x24,thread->id);
+    write32(thread->tib+0x18,thread->tib);write32(thread->tib+0x20,1);write32(thread->tib+0x24,thread->id);guestTlsAttach(thread->tib);
     pthread_attr_t attributes;int error=pthread_attr_init(&attributes);
     if(!error){error=pthread_attr_setstacksize(&attributes,64u<<20);if(!error)error=pthread_create(&thread->native,&attributes,guestThreadEntry,thread.get());pthread_attr_destroy(&attributes);}
-    if(error){heaps->free(GuestHeaps::process,thread->stack);heaps->free(GuestHeaps::process,thread->tib);lastError=8;ret(0,6);return;}
+    if(error){guestTlsDetach(thread->tib);heaps->free(GuestHeaps::process,thread->stack);heaps->free(GuestHeaps::process,thread->tib);lastError=8;ret(0,6);return;}
     thread->started=true;guestThreads.push_back(thread);threadHandles.emplace(thread->handle,thread);
     if(idOut)write32(idOut,thread->id);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Created guest thread %u at %08x suspended=%u",thread->id,thread->start,thread->suspended);
@@ -283,10 +283,10 @@ void timeSetEvent(){
     auto thread=std::make_shared<GuestThread>();thread->id=nextThreadId++;thread->timer=true;
     thread->stack=allocate(4u<<20);thread->tib=allocate(4096);
     write32(thread->tib,UINT32_MAX);write32(thread->tib+4,thread->stack+(4u<<20));write32(thread->tib+8,thread->stack);
-    write32(thread->tib+0x18,thread->tib);write32(thread->tib+0x20,1);write32(thread->tib+0x24,thread->id);
+    write32(thread->tib+0x18,thread->tib);write32(thread->tib+0x20,1);write32(thread->tib+0x24,thread->id);guestTlsAttach(thread->tib);
     pthread_attr_t attributes;int error=pthread_attr_init(&attributes);
     if(!error){error=pthread_attr_setstacksize(&attributes,64u<<20);if(!error)error=pthread_create(&thread->native,&attributes,guestThreadEntry,thread.get());pthread_attr_destroy(&attributes);}
-    if(error){heaps->free(GuestHeaps::process,thread->stack);heaps->free(GuestHeaps::process,thread->tib);timerHandles.erase(id);ret(0,5);return;}
+    if(error){guestTlsDetach(thread->tib);heaps->free(GuestHeaps::process,thread->stack);heaps->free(GuestHeaps::process,thread->tib);timerHandles.erase(id);ret(0,5);return;}
     thread->started=true;guestThreads.push_back(thread);timerWorker=thread;
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Created persistent guest timer worker thread %u",thread->id);ret(id,5);
 }

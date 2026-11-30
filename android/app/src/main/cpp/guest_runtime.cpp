@@ -282,6 +282,29 @@ uint32_t allocate(uint32_t bytes) {
     if(!result) throw GuestStop("Guest allocator exhausted");
     return result;
 }
+// Guest static TLS (MSVC __declspec(thread)): code reads the TLS array at
+// fs:[2Ch] and indexes it with the image's _tls_index. Every guest TIB gets
+// its own block (a copy of the .tls template plus zero fill) at that index,
+// read from Blur.exe's TLS directory. Blur has no TLS callbacks; an image with
+// some is refused rather than run without them.
+void guestTlsAttach(uint32_t tib){
+    const uint32_t base=0x00400000u, nt=base+read32(base+0x3c);
+    const uint32_t dir=read32(nt+0x78+9*8), dirSize=read32(nt+0x78+9*8+4);
+    if(!dir||!dirSize)return;
+    const uint32_t t=base+dir,start=read32(t),end=read32(t+4),indexVa=read32(t+8),callbacks=read32(t+12),zero=read32(t+16);
+    if(callbacks&&read32(callbacks))throw GuestStop("Guest image has TLS callbacks, which the runtime does not run");
+    const uint32_t index=read32(indexVa),size=end-start;
+    const uint32_t block=allocate(size+zero+16),array=allocate(4*(index+1));
+    std::memcpy(ptr(block,size+zero),ptr(start,size),size);std::memset(ptr(block+size,zero+1),0,zero);
+    for(uint32_t i=0;i<index;i++)write32(array+4*i,0);
+    write32(array+4*index,block);write32(tib+0x2c,array);
+}
+void guestTlsDetach(uint32_t tib){
+    const uint32_t array=read32(tib+0x2c);if(!array)return;
+    const uint32_t base=0x00400000u, nt=base+read32(base+0x3c), dir=read32(nt+0x78+9*8);
+    if(dir){const uint32_t block=read32(array+4*read32(read32(base+dir+8)));if(block)heaps->free(GuestHeaps::process,block);}
+    heaps->free(GuestHeaps::process,array);write32(tib+0x2c,0);
+}
 void unsupported() {
     uint32_t index = (lastImport-importBase)/16;
     throw GuestStop("HLE pendiente: " + imports.at(index).name + " desde " + hex(g_cur_func));
@@ -821,7 +844,7 @@ std::string connectGuestRuntime(const char* executable) {
         }else NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Widescreen disabled: original 4:3 geometry");
         memory->commit(stackBase,stackSize); memory->commit(tib,0x1000);
         State fresh; fresh.esp=stackBase+stackSize-64; fresh.fs=tib; fresh.load();
-        write32(tib,0xffffffff); write32(tib+4,stackBase+stackSize); write32(tib+8,stackBase); write32(tib+0x18,tib);
+        write32(tib,0xffffffff); write32(tib+4,stackBase+stackSize); write32(tib+8,stackBase); write32(tib+0x18,tib); guestTlsAttach(tib);
         testGuestScheduling();
         testGuestInput();
         testGuestSoundCaps();
