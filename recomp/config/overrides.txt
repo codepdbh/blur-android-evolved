@@ -1,0 +1,1 @@
+# Blur: functions replaced by native implementations (VA  reason)
