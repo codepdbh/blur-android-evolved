@@ -32,14 +32,14 @@ foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/dinput
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_CORE}/${relative}")
 endforeach()
 add_executable(Blur-Recompiled
-  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c
+  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/host/blur_vm_trace.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c
   ${SHARED_SOURCES} "${RT}/native32/native32.c"
   "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
   $<TARGET_OBJECTS:blur_generated>)
 target_include_directories(Blur-Recompiled PRIVATE ${INCLUDES})
 target_compile_definitions(Blur-Recompiled PRIVATE ${DEFINITIONS})
 target_compile_options(Blur-Recompiled PRIVATE /O2 /W3 /Zi)
-target_link_options(Blur-Recompiled PRIVATE /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO /MANIFEST:NO)
+target_link_options(Blur-Recompiled PRIVATE /BASE:0x30000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO /MANIFEST:NO)
 # The VC90 CRT context is activated at run time (main.c): mt.exe cannot embed
 # a manifest into an image this large.
 add_custom_command(TARGET Blur-Recompiled POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different

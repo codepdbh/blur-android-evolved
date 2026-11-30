@@ -1,0 +1,35 @@
+From b6a0211caa17c7462103ae33f83d548f20dfa526 Mon Sep 17 00:00:00 2001
+From: codepdbh <noreply@localhost>
+Date: Mon, 30 Nov 2026 03:38:09 -0400
+Subject: [PATCH] native32: optional host hook on every new guest TIB (static
+ TLS)
+
+---
+ runtime/native32/native32.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index d51d15e..f3087e7 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -123,6 +123,9 @@ static DWORD g_mach_tls = TLS_OUT_OF_INDEXES;
+ /* A guest thread's TIB. Lifted code reads fs:[n] as MEM32(g_fs_base + n); the
+  * real TEB stays the host's, so a guest SEH frame never lands on a chain
+  * Windows walks. The PEB is the real one: code that reads fs:[30h] wants it. */
++/* Optional host hook run on every new guest TIB (set before the first guest call). */
++void (*native32_tib_hook)(uint32_t *tib);
++
+ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
+     uint32_t* t = (uint32_t*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+     t[0] = 0xFFFFFFFFu;                          /* ExceptionList: end of chain */
+@@ -131,6 +134,7 @@ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
+     t[0x18 / 4] = (uint32_t)(uintptr_t)t;        /* Self                        */
+     t[0x24 / 4] = GetCurrentThreadId();
+     t[0x30 / 4] = __readfsdword(0x30);
++    if (native32_tib_hook) native32_tib_hook(t);   /* e.g. static TLS (fs:[2Ch]) */
+     return (uint32_t)(uintptr_t)t;
+ }
+ 
+-- 
+2.54.0.windows.1
+

@@ -33,6 +33,51 @@ static uint32_t rol32(uint32_t v, unsigned n) {
     return n ? (v << n) | (v >> (32 - n)) : v;
 }
 
+/*
+ * Code the dispatcher writes into each of its 10 contexts (0x460 bytes each,
+ * listed at 0x01FCDCC0) at offset 0x2C and then calls:
+ *
+ *   0F A2        cpuid
+ *   83 E0 DF     and eax, 0xFFFFFFDF
+ *   C3           ret
+ *
+ * Generated at run time, so the static lift cannot contain it. It is answered
+ * natively here, only after checking that the context really holds these
+ * bytes (anything else stays a loud "ICALL to unlifted" failure).
+ */
+#define VM_CTX_LIST 0x01FCDCC0u
+#define VM_CTX_N    10u
+#define VM_STUB_OFF 0x2Cu
+
+static void vm_cpuid_stub(void) {
+    RECOMP_REGS_LOCALS
+    uint32_t _flag_a, _flag_b = 0, _cf = 0, _flag_k = FK_EFLAGS;
+    CPUID(eax, ebx, ecx, edx);
+    eax &= 0xFFFFFFDFu;
+    /* AND: CF = OF = 0, ZF/SF/PF from the result. */
+    _flag_a = (eax == 0 ? 0x40u : 0u) | ((eax >> 24) & 0x80u) |
+              (recomp_parity8((uint8_t)eax) ? 0x04u : 0u);
+    RECOMP_FLAGS_OUT();
+    esp += 4;
+    RECOMP_RETURN();
+}
+
+typedef void (*vm_fn)(void);
+
+vm_fn blur_securom_vm_lookup(uint32_t va) {
+    static const uint8_t stub[6] = {0x0F, 0xA2, 0x83, 0xE0, 0xDF, 0xC3};
+    for (uint32_t i = 0; i < VM_CTX_N; i++) {
+        uint32_t ctx = MEM32(VM_CTX_LIST + 4 * i);
+        if (va != ctx + VM_STUB_OFF)
+            continue;
+        for (unsigned k = 0; k < sizeof stub; k++)
+            if (MEM8(va + k) != stub[k])
+                return 0;
+        return vm_cpuid_stub;
+    }
+    return 0;
+}
+
 void blur_securom_vm_init(uint32_t process_id) {
     RECOMP_REGS_LOCALS
     uint32_t keep_a = eax, keep_b = ebx, keep_c = ecx, keep_d = edx;

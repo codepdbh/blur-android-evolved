@@ -25,6 +25,9 @@ void nfs_widescreen_set_minimap_offset(float dy) { (void)dy; }
 void nfs_widescreen_set_frame_rate(unsigned fps) { (void)fps; }
 void nfs_widescreen_apply_frame_rate(void) {}
 
-/* Manual overrides (none yet): every entry must be justified by assembly. */
-nfs_override_fn nfs_override_lookup(uint32_t va) { (void)va; return 0; }
-int nfs_override_count(void) { return 0; }
+/* Manual overrides: every entry must be justified by assembly. The only one
+ * so far is the CPUID stub the SecuROM-VM dispatcher writes into its
+ * contexts at run time (runtime/common/blur_securom_vm.c). */
+nfs_override_fn blur_securom_vm_lookup(uint32_t va);
+nfs_override_fn nfs_override_lookup(uint32_t va) { return blur_securom_vm_lookup(va); }
+int nfs_override_count(void) { return 1; }

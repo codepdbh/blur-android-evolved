@@ -23,6 +23,37 @@ from lift32 import Lifter as BaseLifter
 
 # `jmp dword [MSVCR90!_setjmp3]` thunk in the reference Blur.exe (3 callers).
 SETJMP_THUNKS = {0x00D449CE}
+# Crack loader + SecuROM-VM dispatcher and handlers (to the end of .8thSin).
+VM_REGION_LO = 0x01FC9000
+
+import os as _os
+import re as _re
+import struct as _struct
+
+_ITAIL_RE = _re.compile(r'RECOMP_ITAIL\(0x([0-9A-F]{8})u\); RECOMP_RETURN\(\);')
+_IMG = None
+
+
+def _image():
+    global _IMG
+    if _IMG is None:
+        import pefile
+        path = _os.environ.get("BLUR_ANALYSIS_EXE",
+                               _os.path.join(_os.path.dirname(__file__), "..", "work", "blur.analysis.exe"))
+        pe = pefile.PE(path, fast_load=True)
+        _IMG = (pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image())
+    return _IMG
+
+
+def _store_chunk(va):
+    """(m, imm, back) if va holds `C7 05 m imm32; E9 rel32`, else None."""
+    ib, img = _image()
+    o = va - ib
+    if not (0 <= o < len(img) - 15) or img[o] != 0xC7 or img[o + 1] != 0x05 or img[o + 10] != 0xE9:
+        return None
+    m, imm = _struct.unpack_from("<II", img, o + 2)
+    rel = _struct.unpack_from("<i", img, o + 11)[0]
+    return m, imm, va + 15 + rel
 
 
 class Lifter(BaseLifter):
@@ -33,6 +64,7 @@ class Lifter(BaseLifter):
         self._insn_addrs = {i.address for b in func.blocks.values() for i in b.instructions}
         self._extra_labels = set()
         text = super().lift_function(func)
+        text = self._inline_store_chunks(text)
         for t in sorted(self._extra_labels):
             if t in self._labels:
                 continue
@@ -44,6 +76,26 @@ class Lifter(BaseLifter):
                     break
             text = "\n".join(lines)
         return text
+
+    def _inline_store_chunks(self, text):
+        # SecuROM moved single `mov dword [m], imm32` instructions of game
+        # functions into .text padding as chunks `mov dword [m], imm32; jmp
+        # back`, reached by a jmp/jcc from the function. The catalog sees the
+        # jump as a tail call to an address that is no function. When `back`
+        # is an instruction of this function, the chunk is inlined:
+        #   MEM32(m) = imm; goto L_back;      (mov does not touch flags)
+        def repl(mo):
+            t = int(mo.group(1), 16)
+            chunk = _store_chunk(t)
+            if chunk is None:
+                return mo.group(0)
+            m, imm, back = chunk
+            if back not in self._insn_addrs:
+                return mo.group(0)
+            self._extra_labels.add(back)
+            return (f"MEM32(0x{m:08X}u) = 0x{imm:08X}u; goto L_{back:08X}; "
+                    f"/* store chunk 0x{t:08X} inlined */")
+        return _ITAIL_RE.sub(repl, text)
 
     def _lift_instruction(self, insn):
         if insn.mnemonic == 'call':
@@ -101,6 +153,17 @@ class Lifter(BaseLifter):
             self._flag_state = ('cmp', "_flag_a, _flag_b")
             return [f"{{ uint32_t _d = {d}; {cap} _cf = (uint32_t)(_flag_a < _flag_b); "
                     f"if (eax == _d) {{ {self._fmt_write(ops[0], s)}; }} else {{ eax = _d; }} }} {cmt}"]
+        if m == 'cmpxchg8b' and ops:
+            # EDX:EAX == m64 ? (ZF=1, m64 = ECX:EBX) : (ZF=0, EDX:EAX = m64).
+            # Only ZF changes; CF is carried over. (One guest thread at a time
+            # runs lifted code, as for xadd/cmpxchg.)
+            a = self._fmt_mem_addr(ops[0].mem)
+            self._flag_state = None
+            return [f"{{ uint32_t _p = {a}; uint32_t _lo = MEM32(_p), _hi = MEM32(_p + 4u); "
+                    f"uint32_t _keep_cf = recomp_cond(_flag_k, _flag_a, _flag_b, CC_B) ? 1u : 0u; "
+                    f"if (_lo == eax && _hi == edx) {{ MEM32(_p) = ebx; MEM32(_p + 4u) = ecx; _flag_a = 0x40u | _keep_cf; }} "
+                    f"else {{ eax = _lo; edx = _hi; _flag_a = _keep_cf; }} "
+                    f"_flag_b = 0; _cf = _keep_cf; _flag_k = FK_EFLAGS; }} {cmt}"]
         if m == 'pause':
             return [f"/* pause */ {cmt}"]
         if m.startswith('fcmov') and ops:
@@ -114,6 +177,18 @@ class Lifter(BaseLifter):
             # AMD's two-byte return: the prefix has no effect.
             insn.mnemonic = 'ret'
             return super()._lift_instruction(insn)
+        if m == 'ret' and insn.address >= VM_REGION_LO:
+            # SecuROM-VM handlers leave the VM with `popfd; popal; ret`, the
+            # ret jumping to an address the VM pushed (e.g. the API a
+            # virtualized call targets, its return address underneath). A
+            # lifted call always pushes RECOMP_RETADDR, so any other value on
+            # top of the stack is such a jump: pop it, release the immediate,
+            # and dispatch to it; it then returns to our caller as the x86 did.
+            n = 4 + (ops[0].imm if ops else 0)
+            self._flag_state = None
+            return [f"{{ uint32_t _rt = MEM32(esp); if (_rt != RECOMP_RETADDR) {{ esp += {n}u; "
+                    f"RECOMP_ITAIL(_rt); RECOMP_RETURN(); }} }} /* ret-as-jump check */"] \
+                + super()._lift_instruction(insn)
         if insn.mnemonic in ('bsf', 'bsr') and insn.operands and len(insn.operands) == 2 \
                 and insn.operands[0].size == 4:
             # Bit scans (absent from lift32). ZF=1 and the destination is left
