@@ -23,6 +23,7 @@ git clone https://github.com/codepdbh/nfsmwpc-recompiled references/nfsmwpc-reco
 git clone https://github.com/sp00nznet/pcrecomp work/pcrecomp
 git -C work/pcrecomp checkout -b blur-patched 35548b8d0
 git -C work/pcrecomp am ../../references/nfsu2-recompiled/patches/pcrecomp/*.patch
+git -C work/pcrecomp am ../../recomp/patches/*.patch   # Blur fixes on top
 ```
 
 ## 2. Analysis, catalog and lift
