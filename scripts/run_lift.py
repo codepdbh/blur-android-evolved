@@ -50,6 +50,12 @@ def restore_seeds(dis, iat, funcs, seeds):
     0x680065), so a seed covered by a function that a direct CALL targets (or
     that is itself a seed) is the bogus one and is skipped; only an uncalled,
     unseeded start loses to the seed.
+
+    "Called" includes the target of a direct `jmp` from another function (a
+    tail call) and a 16-aligned start right after int3 padding (MSVC's
+    function layout). Blur's 0x00B69400, a constructor reached only through
+    `jmp 0xB69400` from 0x004034E3, lost to three float constants that
+    decode as addresses inside its body and was missing from the catalog.
     """
     starts = {}
     for a, f in funcs.items():
@@ -58,8 +64,19 @@ def restore_seeds(dis, iat, funcs, seeds):
                 for k in range(ins.address + 1, ins.address + ins.size):
                     starts.setdefault(k, set()).add(a)
     called = set()
-    for f in funcs.values():
+    for a, f in funcs.items():
         called |= set(f.calls_to)
+        for b in f.blocks.values():
+            for ins in b.instructions:
+                if ins.is_uncond_jump:
+                    t = ins.get_branch_target()
+                    if t is not None and t not in f.blocks:
+                        called.add(t)
+    for a in funcs:
+        if a % 16 == 0:
+            prev = dis.read_bytes(a - 1, 1)
+            if prev and prev[0] == 0xCC:
+                called.add(a)
     missing = [s for s in seeds if s not in funcs]
     bogus, restore, skipped = set(), [], 0
     for s in missing:
