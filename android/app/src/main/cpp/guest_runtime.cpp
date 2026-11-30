@@ -526,6 +526,7 @@ std::string moduleString(uint32_t base, uint32_t size, uint32_t rva) {
     throw GuestStop("Unterminated PE import name");
 }
 void imageRange(uint32_t rva, uint64_t bytes) { moduleRange(imageSize,rva,bytes); }
+extern "C" void blur_securom_vm_init(uint32_t process_id);
 extern "C" void blur_guest_longjmp(void);   // runtime/common/blur_setjmp.c
 extern "C" void blur_fatal(const char* why,uint32_t a,uint32_t b){
     char line[256];std::snprintf(line,sizeof line,"%s (0x%08x, 0x%08x)",why,a,b);throw GuestStop(line);
@@ -599,7 +600,7 @@ void loadImage(const char* path) {
         nt.FileHeader.SizeOfOptionalHeader<sizeof(pe_opt_header32)) throw GuestStop("Expected x86 PE32");
     auto opt=nt.OptionalHeader; imageBase=opt.ImageBase; imageSize=opt.SizeOfImage;
     resourceRva=opt.DataDirectory[2].VirtualAddress;resourceSize=opt.DataDirectory[2].Size;
-    if (imageBase!=0x400000 || imageSize!=0x678e4e || opt.AddressOfEntryPoint!=0x3c4040)  // speed.exe (Most Wanted, SHA-256 80774c2e...253c)
+    if (imageBase!=0x400000 || imageSize!=0x1cce000 || opt.AddressOfEntryPoint!=0x1bc9000)  // Blur.exe (SHA-256 6832d823...4594)
         throw GuestStop("PE layout does not match generated Blur code");
     // The loader maps whole pages: speed.exe's SizeOfImage (0x678E4E) is not
     // page aligned and its last section's raw data runs to 0x679000.
@@ -615,7 +616,10 @@ void loadImage(const char* path) {
         if (uint64_t(sec.PointerToRawData)+sec.SizeOfRawData>file.size()) throw GuestStop("Truncated PE section");
         std::memcpy(ptr(imageBase+sec.VirtualAddress,sec.SizeOfRawData),file.data()+sec.PointerToRawData,sec.SizeOfRawData);
     }
-    entry=imageBase+opt.AddressOfEntryPoint;
+    // The header entry is the image's SecuROM-unwrap loader; the port runs the
+    // MSVC9 mainCRTStartup (OEP) and does the loader's work itself
+    // (blur_securom_vm_init, runtime/common/blur_securom_vm.c).
+    entry=0x00d44515u;
     // Guest VAs stay fixed; the 64-bit host base is ADDR's offset. No PE
     // relocation toward the host address and no executable x86 mapping.
     auto directory=opt.DataDirectory[PE_DIR_IMPORT];
@@ -830,6 +834,8 @@ std::string connectGuestRuntime(const char* executable) {
         // Restore a clean CPU state before executing the real CRT entry.
         fresh.load();
         bindDeferredModuleImports();
+        fresh.load();
+        blur_securom_vm_init(static_cast<uint32_t>(getpid()));  // same value as the HLE GetCurrentProcessId
         fresh.load();
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Entering actual lifted CRT entry %08x",entry);
         uint32_t result=callGuest(entry,{});

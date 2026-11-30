@@ -162,6 +162,23 @@ def main(src, workdir="work"):
             data[fo + 11] = 0x90
             pushjmpi.append([site, a, struct.unpack("<I", mem)[0]])
 
+    # 5. The SecuROM-VM dispatcher that the unwrapped image carries (entered
+    #    from game code through `jmp [0x01C44A70]` stubs at 0x0134EE00/13)
+    #    dispatches `jmp eax` to handlers listed, zero-terminated, at
+    #    0x01FCA100 (raw handler VAs in the file; the loader re-encodes them at
+    #    start, see runtime/common/blur_securom_vm.c). All are code seeds.
+    VM_TABLE = 0x01FCA100
+    t = VM_TABLE
+    while True:
+        v = struct.unpack_from("<I", img, t - ib)[0]
+        if not v:
+            break
+        if sec_of(v) in (".text", ".8thSin"):
+            wrapper_seeds.add(v)
+        t += 4
+    for v in (0x01FC9100, 0x01FC90B0, 0x01FC90BE, 0x01FC90C9, 0x01FC90D1):
+        wrapper_seeds.add(v)
+
     # 1. entry point
     ep_off = pe.OPTIONAL_HEADER.get_file_offset() + 16  # AddressOfEntryPoint
     struct.pack_into("<I", data, ep_off, OEP - ib)

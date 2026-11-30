@@ -67,7 +67,7 @@ if(NOT CRT_GEN_SOURCES)
 endif()
 list(APPEND ANDROID_GEN_SOURCES ${CRT_GEN_SOURCES})
 set_property(GLOBAL PROPERTY JOB_POOLS guest_compile=4)
-add_library(nfs_guest OBJECT ${ANDROID_GEN_SOURCES})
+add_library(nfs_guest OBJECT ${ANDROID_GEN_SOURCES} "${NFS_ROOT}/runtime/common/blur_securom_vm.c")
 set_property(TARGET nfs_guest PROPERTY JOB_POOL_COMPILE guest_compile)
 target_include_directories(nfs_guest PRIVATE "${NFS_ROOT}/runtime/common" "${PCRECOMP}/runtime/recomp32" "${GEN_DIR}")
 # RECOMP_LOCAL_REGS: guest registers live in locals of each lifted function
