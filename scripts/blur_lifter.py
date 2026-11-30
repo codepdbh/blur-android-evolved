@@ -41,7 +41,49 @@ class Lifter(BaseLifter):
                     "  else { RECOMP_REGS_IN(); eax = blur_setjmp_value(); }",
                     "  RECOMP_FLAGS_IN(); }",
                 ]
-        if insn.mnemonic in ('repz ret', 'rep ret'):
+        m = insn.mnemonic
+        ops = insn.operands or []
+        cmt = f"/* 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str} */"
+        if m.startswith('lock '):
+            m = m[5:]
+        if m in ('fcomi', 'fucomi', 'fcompi', 'fucompi', 'fcomip', 'fucomip'):
+            # x87 compare straight into ZF/PF/CF (P6+). Capstone spells the
+            # popping forms fcompi/fucompi, which lift32 (expecting fcomip)
+            # never matched: 1,182 sites in Blur. Unordered sets all three.
+            src = self._fmt_fpu_src(ops) if ops else "_st[1]"
+            pop = " fp_pop();" if m in ('fcompi', 'fucompi', 'fcomip', 'fucomip') else ""
+            self._flag_state = None
+            self._flag_seq += 1
+            return [f"{{ int _c = FPU_CMP(_st[0], {src}); _fpu_cmp = _c; "
+                    f"_flag_a = _c == 2 ? 0x45u : _c < 0 ? 0x01u : _c == 0 ? 0x40u : 0u; "
+                    f"_flag_b = 0; _cf = _flag_a & 1u; _flag_k = FK_EFLAGS;{pop} }} {cmt}"]
+        if m == 'xadd' and len(ops) == 2:
+            # dst <- dst + src, src <- old dst; flags as ADD. (Atomicity: the
+            # lifted machine runs one guest thread at a time.)
+            from lift32 import op_bits
+            d, s = self._fmt_read(ops[0]), self._fmt_read(ops[1])
+            cap = self._flag_capture("_d", "_s", op_bits(ops[0]))
+            self._flag_state = ('add', "_flag_a, _flag_b")
+            return [f"{{ uint32_t _d = {d}, _s = {s}; {cap} "
+                    f"_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a); "
+                    f"{self._fmt_write(ops[1], '_d')}; {self._fmt_write(ops[0], '_d + _s')}; }} {cmt}"]
+        if m == 'cmpxchg' and len(ops) == 2 and ops[0].size == 4:
+            # Compare EAX with dst: equal -> dst <- src, else EAX <- dst. Flags as CMP eax, dst.
+            d, s = self._fmt_read(ops[0]), self._fmt_read(ops[1])
+            cap = self._flag_capture("eax", "_d", 32)
+            self._flag_state = ('cmp', "_flag_a, _flag_b")
+            return [f"{{ uint32_t _d = {d}; {cap} _cf = (uint32_t)(_flag_a < _flag_b); "
+                    f"if (eax == _d) {{ {self._fmt_write(ops[0], s)}; }} else {{ eax = _d; }} }} {cmt}"]
+        if m == 'pause':
+            return [f"/* pause */ {cmt}"]
+        if m.startswith('fcmov') and ops:
+            # FCMOVcc st(0), st(i): conditions read CF/ZF/PF from the lazy flags.
+            cond = {'fcmovb': 'CC_B', 'fcmovnb': 'CC_AE', 'fcmove': 'CC_E', 'fcmovne': 'CC_NE',
+                    'fcmovbe': 'CC_BE', 'fcmovnbe': 'CC_A', 'fcmovu': 'CC_P', 'fcmovnu': 'CC_NP'}.get(m)
+            if cond:
+                src = self._fmt_fpu_src(ops)
+                return [f"if (recomp_cond(_flag_k, _flag_a, _flag_b, {cond})) _st[0] = {src}; {cmt}"]
+        if m in ('repz ret', 'rep ret'):
             # AMD's two-byte return: the prefix has no effect.
             insn.mnemonic = 'ret'
             return super()._lift_instruction(insn)
