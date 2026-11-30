@@ -248,6 +248,8 @@ int main(int argc, char **argv) {
     }
     /* The image's loader stub (never run) re-encodes the SecuROM-VM handler
      * table; do that work here (runtime/common/blur_securom_vm.c). */
+    if (!g_native) { extern void blur_guest_tls_init(void); blur_guest_tls_init(); }
+    { extern void blur_vm_trace_init(int); blur_vm_trace_init(g_native); }  /* diagnostic, BLUR_VM_TRACE=1 */
     { extern void blur_securom_vm_init(uint32_t); blur_securom_vm_init(GetCurrentProcessId()); }
     NFS_LOG(BOOT, "entering original entry point 0x%08X", entry);
     nfs_log_flush();

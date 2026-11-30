@@ -127,12 +127,24 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from) {
     const char *n = native32_name(va);
     snprintf(why, sizeof why, "%s to unlifted guest address 0x%08X from sub_%08X %s",
              kind, va, from, n ? n : "");
+    if (va >= 0x01FCB100u && va < 0x01FCDCC0u) {
+        /* Inside a SecuROM-VM context (10 x 0x460 bytes): dump the context so
+         * the code the VM generated there can be studied. */
+        uint32_t ctx = 0x01FCB100u + (va - 0x01FCB100u) / 0x460u * 0x460u;
+        const uint8_t *b = (const uint8_t *)(uintptr_t)ctx;
+        for (uint32_t o = 0; o < 0x100; o += 16) {
+            char line[80]; int k = snprintf(line, sizeof line, "VMCTX %08X:", ctx + o);
+            for (int j = 0; j < 16; j++) k += snprintf(line + k, sizeof line - k, " %02X", b[o + j]);
+            fprintf(stderr, "%s\n", line);
+        }
+    }
     nfs_report(why, NULL);
     TerminateProcess(GetCurrentProcess(), 4);
 }
 
 /* ---- manual overrides ---- */
 recomp_func_t recomp_lookup_manual(uint32_t va) {
+    { extern void blur_vm_trace_lifted(uint32_t); blur_vm_trace_lifted(va); }
     return (recomp_func_t)nfs_override_lookup(va);
 }
 
@@ -173,4 +185,42 @@ void nfs_install_crash_handler(void) {
     g_host_lo = (uint32_t)(uintptr_t)self;
     g_host_hi = g_host_lo + nt->OptionalHeader.SizeOfImage;
     AddVectoredExceptionHandler(0, crash_veh);
+}
+
+/* ---- guest static TLS ----
+ * Blur uses __declspec(thread) (MSVC implicit TLS): code reads the TLS array
+ * at fs:[2Ch], indexes it with the image's _tls_index, and uses the block.
+ * The Windows loader builds that for the image it loaded (the host), not for
+ * Blur.exe, so every guest TIB gets its own block here: a copy of the .tls
+ * template plus zero fill, at index 0 (the value _tls_index already holds). */
+static uint32_t g_tls_start, g_tls_size, g_tls_zero, g_tls_index_va;
+
+static void guest_tib_tls(uint32_t *tib) {
+    if (!g_tls_size && !g_tls_zero) return;
+    uint32_t n = g_tls_size + g_tls_zero;
+    uint8_t *block = (uint8_t *)VirtualAlloc(NULL, n + 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint32_t *array = (uint32_t *)(block + ((n + 15) & ~15u));
+    memcpy(block, (const void *)(uintptr_t)g_tls_start, g_tls_size);   /* zero fill: VirtualAlloc */
+    array[*(uint32_t *)(uintptr_t)g_tls_index_va] = (uint32_t)(uintptr_t)block;
+    tib[0x2C / 4] = (uint32_t)(uintptr_t)array;
+}
+
+void blur_guest_tls_init(void) {
+    extern void (*native32_tib_hook)(uint32_t *tib);
+    IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)(uintptr_t)(NFS_GUEST_BASE +
+        ((IMAGE_DOS_HEADER *)(uintptr_t)NFS_GUEST_BASE)->e_lfanew);
+    IMAGE_DATA_DIRECTORY d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    if (!d.VirtualAddress) return;
+    IMAGE_TLS_DIRECTORY32 *t = (IMAGE_TLS_DIRECTORY32 *)(uintptr_t)(NFS_GUEST_BASE + d.VirtualAddress);
+    g_tls_start = t->StartAddressOfRawData;
+    g_tls_size = t->EndAddressOfRawData - t->StartAddressOfRawData;
+    g_tls_zero = t->SizeOfZeroFill;
+    g_tls_index_va = t->AddressOfIndex;
+    /* Blur has no TLS callbacks (AddressOfCallBacks lists none); refuse
+     * silently-wrong behaviour if a different image had some. */
+    if (t->AddressOfCallBacks && *(uint32_t *)(uintptr_t)t->AddressOfCallBacks)
+        { extern void blur_fatal(const char *, uint32_t, uint32_t); blur_fatal("guest image has TLS callbacks, which the host does not run", t->AddressOfCallBacks, 0); }
+    native32_tib_hook = guest_tib_tls;
+    NFS_LOG(BOOT, "guest static TLS: template %08X+%u, zero fill %u, index at %08X",
+            g_tls_start, g_tls_size, g_tls_zero, g_tls_index_va);
 }

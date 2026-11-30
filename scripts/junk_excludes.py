@@ -17,7 +17,7 @@ JUNK = {"insb", "insw", "insd", "outsb", "outsw", "outsd", "in", "out", "arpl", 
         "aaa", "aas", "aad", "aam", "daa", "das", "iretd", "iret", "hlt", "sti", "cli",
         "into", "sldt", "str", "lsl", "lar", "salc", "int1", "lcall", "ljmp", "popaw",
         "pushaw", "lgdt", "lidt", "sgdt", "sidt", "lldt", "ltr", "verr", "verw", "les", "lds",
-        "retf", "retfd", "icebp", "wait", "lock", "xlatb", "int"}
+        "retf", "retfd", "icebp", "wait", "xlatb", "int"}
 
 FUNC = re.compile(r"^void (\w*?)sub_([0-9A-F]{8})\(void\)")
 GOTO = re.compile(r"goto (L_[0-9A-F]{8});")
