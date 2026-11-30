@@ -526,6 +526,10 @@ std::string moduleString(uint32_t base, uint32_t size, uint32_t rva) {
     throw GuestStop("Unterminated PE import name");
 }
 void imageRange(uint32_t rva, uint64_t bytes) { moduleRange(imageSize,rva,bytes); }
+extern "C" void blur_guest_longjmp(void);   // runtime/common/blur_setjmp.c
+extern "C" void blur_fatal(const char* why,uint32_t a,uint32_t b){
+    char line[256];std::snprintf(line,sizeof line,"%s (0x%08x, 0x%08x)",why,a,b);throw GuestStop(line);
+}
 struct DeferredModuleImport{std::string dll,name;uint32_t slot;};
 std::vector<DeferredModuleImport> deferredModuleImports;
 bool isLiftedModuleName(const std::string& dll);
@@ -541,6 +545,10 @@ void bindImports(uint32_t base, uint32_t size, uint32_t directoryRva, uint32_t d
         if (!descriptor.Name && !descriptor.FirstThunk) { terminated=true; break; }
         auto dll=moduleString(base,size,descriptor.Name);
         std::transform(dll.begin(),dll.end(),dll.begin(),[](unsigned char c){return char(std::tolower(c));});
+        // d3dx9_42.dll imports the system msvcrt.dll; Blur runs the real VC90
+        // CRT as a lifted module, whose exports are a superset. One CRT also
+        // means one heap and one errno/locale state for the game and D3DX.
+        if(dll=="msvcrt.dll"&&isLiftedModuleName("msvcr90.dll"))dll="msvcr90.dll";
         if(isLiftedModuleName(dll)){
             // A DLL that runs as lifted code (d3dx9_26.dll): its slots get the
             // export VAs once it is mapped and its DllMain ran (bindDeferredModuleImports).
@@ -550,6 +558,13 @@ void bindImports(uint32_t base, uint32_t size, uint32_t directoryRva, uint32_t d
                 moduleRange(size,nameRva,4);moduleRange(size,iatRva,4);
                 uint32_t thunk=read32(base+nameRva);if(!thunk)break;
                 std::string name=(thunk&PE_ORDINAL_FLAG)?"#"+std::to_string(thunk&0xffff):moduleString(base,size,thunk+2);
+                if(dll=="msvcr90.dll"&&name=="longjmp"){
+                    // Guest setjmp is lifted in place (scripts/blur_lifter.py); its
+                    // longjmp must restore that record, not run the CRT's own.
+                    uint32_t va=importBase+uint32_t(imports.size())*16;
+                    imports.push_back({"msvcr90.dll!longjmp (guest setjmp records)",blur_guest_longjmp});
+                    write32(base+iatRva,va);continue;
+                }
                 deferredModuleImports.push_back({dll,name,base+iatRva});write32(base+iatRva,0);
             }
             continue;

@@ -71,6 +71,20 @@ void enterCritical() {
     if(count==1)currentTrace().hold(address);
     ret(0,1);
 }
+// TryEnterCriticalSection (Blur's job/stream threads): EnterCriticalSection
+// without waiting. Returns TRUE when the caller now owns it (also recursively).
+void tryEnterCritical() {
+    uint32_t address=arg(0); auto cs=criticalSections.find(address);
+    if(cs==criticalSections.end()){
+        if(read32(address+4)==UINT32_MAX&&read32(address+8)==0&&read32(address+12)==0){
+            criticalSections[address]=std::make_shared<std::recursive_mutex>();cs=criticalSections.find(address);
+        }else throw GuestStop("TryEnterCriticalSection without initialization: "+hex(address));
+    }
+    if(!cs->second->try_lock()){ret(0,1);return;}
+    auto count=read32(address+8)+1; write32(address+8,count); write32(address+4,count-1); write32(address+12,guestThreadId);
+    if(count==1)currentTrace().hold(address);
+    ret(1,1);
+}
 void leaveCritical() {
     uint32_t address=arg(0); auto cs=criticalSections.find(address); uint32_t count=read32(address+8);
     if(cs==criticalSections.end()||!count||read32(address+12)!=guestThreadId) throw GuestStop("Unbalanced LeaveCriticalSection");
@@ -521,7 +535,18 @@ void interlockedExchange(){uint32_t target=arg(0),old=read32(target);write32(tar
 void interlockedIncrement(){uint32_t target=arg(0),value=read32(target)+1;write32(target,value);ret(value,1);}
 void interlockedDecrement(){uint32_t target=arg(0),value=read32(target)-1;write32(target,value);ret(value,1);}
 void interlockedCompareExchange(){uint32_t target=arg(0),old=read32(target);if(old==arg(2))write32(target,arg(1));ret(old,3);}
+// RaiseException: guest SEH frames live in the simulated TIB, and the only
+// raise on Blur's normal path is the MSVC SetThreadName convention
+// (0x406D1388, seen for a debugger only; its raiser catches it). Returning is
+// what the original observes without a debugger. Any other code stops loudly
+// until guest SEH dispatch exists.
+void raiseException(){
+    uint32_t code=arg(0);
+    if(code==0x406d1388u){ret(0,4);return;}
+    char why[96];std::snprintf(why,sizeof why,"Guest RaiseException(0x%08x) needs guest SEH dispatch",code);throw GuestStop(why);
+}
 const std::map<std::string,recomp_func_t> kernelFunctions={
+    {"RaiseException",raiseException},
     {"IsBadReadPtr",isBadReadPtr},{"IsBadWritePtr",isBadWritePtr},{"VirtualProtect",virtualProtect},
     {"CreateMutexA",createMutex},{"ReleaseMutex",releaseMutex},
     {"GetTimeZoneInformation",getTimeZoneInformation},
@@ -538,7 +563,7 @@ const std::map<std::string,recomp_func_t> kernelFunctions={
     {"GetProcAddress",getProcAddress},{"GetModuleHandleW",moduleHandleW},{"GetLastError",getLastError},{"SetLastError",setLastError},
     {"TlsAlloc",tlsAlloc},{"TlsFree",tlsFree},{"TlsGetValue",tlsGet},{"TlsSetValue",tlsSet},
     {"InitializeCriticalSection",initializeCritical},{"InitializeCriticalSectionAndSpinCount",initializeCriticalSpin},
-    {"EnterCriticalSection",enterCritical},{"LeaveCriticalSection",leaveCritical},{"DeleteCriticalSection",deleteCritical},
+    {"EnterCriticalSection",enterCritical},{"TryEnterCriticalSection",tryEnterCritical},{"LeaveCriticalSection",leaveCritical},{"DeleteCriticalSection",deleteCritical},
     {"GetStartupInfoA",startupInfo},{"SetHandleCount",setHandleCount},{"GetCommandLineA",commandLine},{"GetEnvironmentStrings",environmentA},
     {"GetEnvironmentStringsA",environmentA},{"GetEnvironmentStringsW",environmentW},
     {"FreeEnvironmentStringsA",freeEnvironmentA},{"FreeEnvironmentStringsW",freeEnvironmentW},
