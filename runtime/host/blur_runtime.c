@@ -93,11 +93,15 @@ void nfs_report(const char *why, const void *host_ctx) {
         out(f, "  %08X  %08X%s", a, v, code ? "  <- code" : "");
     }
 
-    /* DIAGNOSTIC: BLUR_CRASH_DUMP=<hex va>:<hex len>[,...] adds guest memory. */
+    /* DIAGNOSTIC: BLUR_CRASH_DUMP=[*..]<hex va>:<hex len>[,...] adds guest
+     * memory; each leading '*' first replaces va with the dword stored there. */
     for (const char *s = getenv("BLUR_CRASH_DUMP"); s && *s;) {
         char *e;
+        int deref = 0;
+        while (*s == '*') { deref++; s++; }
         uint32_t va = (uint32_t)strtoul(s, &e, 16), len = 0x40;
         if (e == s) break;
+        while (deref-- > 0 && readable(va, 4)) va = *(uint32_t *)(uintptr_t)va;
         if (*e == ':') len = (uint32_t)strtoul(e + 1, &e, 16);
         out(f, "guest memory %08X+%X:", va, len);
         for (uint32_t o = 0; o < len; o += 16) {
@@ -171,10 +175,22 @@ static void watch_log(int i) {
     const uint32_t *sp = (const uint32_t *)(uintptr_t)g_esp;
     fprintf(stderr, "[BLUR:WATCH] t%lu icall %08X from sub_%08X ecx=%08X args %08X %08X %08X %08X\n",
             GetCurrentThreadId(), g_watch[i], g_cur_func, g_ecx, sp[1], sp[2], sp[3], sp[4]);
+    /* first argument as text, when it is a readable printable string */
+    const char *a0 = (const char *)(uintptr_t)sp[1];
+    if (sp[1] >= 0x10000u && readable(sp[1], 8) && a0[0] >= 0x20 && a0[0] < 0x7F)
+        fprintf(stderr, "[BLUR:WATCH]   arg0 \"%.120s\"\n", a0);
+    else if (sp[1] >= 0x10000u && readable(sp[1], 16)) {
+        const uint8_t *b = (const uint8_t *)a0;
+        fprintf(stderr, "[BLUR:WATCH]   arg0 bytes %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    }
     fflush(stderr);
     recomp_func_t fn = recomp_lookup(g_watch[i]);
     if (!fn) { extern void blur_fatal(const char *, uint32_t, uint32_t); blur_fatal("BLUR_WATCH_ICALL target is not a lifted function", g_watch[i], 0); }
+    uint32_t va = g_watch[i];
     fn();
+    fprintf(stderr, "[BLUR:WATCH]   %08X returned eax=%08X\n", va, g_eax);
+    fflush(stderr);
 }
 static void watch_t0(void) { watch_log(0); }
 static void watch_t1(void) { watch_log(1); }

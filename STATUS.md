@@ -66,12 +66,19 @@ below claims gameplay.
 ## Open blockers / risks
 
 0. **Current stop (host):** `sub_004811A0` reads entry 0 of the
-   `RLDatabase` registry (global 0x01133220, RLDatabase.cpp), which is still
-   empty. Entries are added by the XT type "System" field callback
-   (0x004A1D40, message 0) when game-data objects are instanced; it is never
-   called, and `gamedata.pak` is only read for its first 256 KB before the
-   crash. Being bisected with `BLUR_NATIVE_RANGE`.
-
+   `RLDatabase` registry (global 0x01133220), which is empty because no XT
+   data was loaded: the XT loader (0x00B97C90 -> 0x00BCE070 -> 0x00BCDEE0)
+   queues 18 files (`gamedata\Xt\Amax.bin`, `RLDatabase.bin`, ...) and every
+   VFS open (vtable 0x00EFAA08 slot 0 = 0x00CB4D30) returns NULL, while opens
+   of `graphics\...`, `Ui\...` and `cache/gamedata.sig` succeed. So the
+   contents of `gamedata.pak` are not reachable: `gamedata.pak` and
+   `gamedata_boot.pak` are the signed archives (header flags `02 01`, a
+   128-byte `.sig` each); only 256 KB of gamedata.pak is read. Next: the
+   archive constructor 0x00CB61B0 called by the mount 0x00CB1400
+   (TOC read / signature check) - a lifter bug in its bignum or hash code is
+   the main suspect. Native-range bisection is not usable here: native
+   ranges hang (spin-waits under the machine lock) and every hung test
+   process stays stuck in kernel teardown (3 such processes, ~45 MB each).
 1. Catalog memory: the first run paged the host (8.8 GB). Rerun with a
    slotted instruction model and a 6 GB guard.
 2. Guest C++ exception dispatch is not implemented (fatal report if thrown).
