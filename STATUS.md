@@ -10,7 +10,7 @@ below claims gameplay.
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
-| M3–M5 First frame, menus, race on host | in progress | the host draws: 3–4 draw calls per frame from frame 60 on (probably the loading screen; not seen yet); no menu yet |
+| M3–M5 First frame, menus, race on host | in progress | the host plays the intro movies (Bink), shows the title screen rendered by the engine (394 draws/frame) and, driven by the virtual pad, the first UI screen (welcome + autosave notice); that UI is laid out wrong (overlapping, oversized elements, transition frozen) and does not advance - no menu yet |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -62,6 +62,10 @@ below claims gameplay.
   oracle look like it "exits 0").
 * FILE log now includes ReadFile / CreateFileMappingA / MapViewOfFile;
   BOOT log records exit/ExitProcess/TerminateProcess with the caller.
+* `BLUR_PAD=<script>` - virtual XInput pad 0, e.g.
+  `A@45000,START@55000:300,LT=255@70000:2000` (ms since start).
+* `BLUR_SHOT_DIR=<abs dir> BLUR_SHOT_FRAMES=600,1200` - BMP of the render
+  target right before those frames' Present.
 * Direct/indirect call tracer: configure with
   `-DBLUR_CALLTRACE_GEN="recomp_0139;recomp_0140"` (those generated files
   are rebuilt with a logging `RECOMP_CALL`/`RECOMP_ICALL`), run with
@@ -85,10 +89,16 @@ below claims gameplay.
 
 ## Open blockers / risks
 
-0. **Current stop (host):** `sub_005CE3C0` calls `0x005CE690`, which was
-   excluded as "not code" because of the jump-table overrun above. Catalog
-   regenerated with the bounded reader; re-lift in progress. (The previous
-   stop, the empty `RLDatabase`, was the `rep movs` bug and is gone.)
+0. **Current stop (host):** the first UI screen after the title (welcome +
+   autosave notice) renders with a broken layout and a frozen transition,
+   and pad presses no longer advance it; the save system (CreateFileW /
+   FindFirstFileW / SHGetSpecialFolderPathW, now logged) is never called.
+   The widescreen layer patches nothing, so this is a lifted-code bug
+   (suspect: float/SSE math in the UI animation). The native oracle
+   (`BLUR_NATIVE=1`) crashes before rendering and cannot be compared.
+   Fixed today: empty `RLDatabase` (`rep movs`), excluded `0x005CE690`
+   (jump-table overrun), missing `0x00B69400` (tail-called function lost
+   to data seeds).
    Native-range bisection stays unusable: native ranges hang, and every
    hung test process stays stuck in kernel teardown (3 such processes,
    ~45 MB each, until the next reboot).
@@ -100,7 +110,6 @@ below claims gameplay.
 
 ## Next steps
 
-1. Release the wrongly excluded functions (bounded jump tables) and continue
-   past `0x005CE690`.
-2. Continue until menus render, then a race.
+1. Find the mis-lifted UI animation/layout code and reach the menus.
+2. Then a race (virtual pad script), then the Android build.
 3. Android: build the APK with the real lifted code and test on the Redmi.
