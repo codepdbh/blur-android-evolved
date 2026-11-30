@@ -583,7 +583,7 @@ void loadImage(const char* path) {
     auto opt=nt.OptionalHeader; imageBase=opt.ImageBase; imageSize=opt.SizeOfImage;
     resourceRva=opt.DataDirectory[2].VirtualAddress;resourceSize=opt.DataDirectory[2].Size;
     if (imageBase!=0x400000 || imageSize!=0x678e4e || opt.AddressOfEntryPoint!=0x3c4040)  // speed.exe (Most Wanted, SHA-256 80774c2e...253c)
-        throw GuestStop("PE layout does not match generated NFSMW code");
+        throw GuestStop("PE layout does not match generated Blur code");
     // The loader maps whole pages: speed.exe's SizeOfImage (0x678E4E) is not
     // page aligned and its last section's raw data runs to 0x679000.
     imageSize=(imageSize+0xfffu)&~0xfffu;
@@ -895,7 +895,7 @@ void setGuestNetworkIdentity(uint64_t identity){
 void setGuestWidescreen(bool enabled){std::lock_guard<MachineMutex> lock(machine);if(!memory)guestWidescreen=enabled;}
 void setGuestLanguage(const char* language){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;
-    for(const char* known:{"Spanish","English","French","German","Italian","Dutch","Swedish","Danish","Finnish","Polish","Korean","Chinese"})
+    for(const char* known:{"English","Spanish","French","German","Italian"})
         if(language&&std::strcmp(known,language)==0){guestLanguage=known;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Selected guest language: %s",known);return;}
-    guestLanguage="Spanish";
+    guestLanguage="English";
 }

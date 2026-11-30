@@ -7,13 +7,13 @@ android {
         applicationId 'com.androidevolved.blur'
         minSdk 29
         targetSdk 35
-        versionCode 18
-        versionName '0.1.17'
-        // -PnfsAbi=armeabi-v7a builds the separate 32-bit APK.
-        ndk { abiFilters(project.findProperty('nfsAbi') ?: 'arm64-v8a') }
+        versionCode 1
+        versionName '0.1.0-alpha'
+        // arm64-v8a only (Blur's guest needs the 4 GB guest address space).
+        ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static' } }
     }
-    externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.30.5' } }
+    externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.31.6' } }
     // adrenotools opens its namespace hook libraries by path from nativeLibraryDir.
     packaging { jniLibs { useLegacyPackaging true } }
 }

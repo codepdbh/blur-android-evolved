@@ -27,11 +27,11 @@ import java.util.zip.ZipOutputStream;
  * Crash detection and tester reports (after the MW port). Reports contain this app's own log, the
  * device and the launcher options; never game files or saves. Nothing is uploaded automatically.
  * GitHub cannot take an attachment through the new-issue link, so the issue body carries a compact
- * technical summary of the game log, and the full ZIP is saved to Download/NFSMW for the player to
+ * technical summary of the game log, and the full ZIP is saved to Download/Blur for the player to
  * attach.
  */
 final class Diagnostics {
-    static final String ISSUES = "https://github.com/codepdbh/nfsmwpc-recompiled/issues/new";
+    static final String ISSUES = "https://github.com/codepdbh/blur-android-evolved/issues/new";
     private static final int LIMIT = 4 * 1024 * 1024;
     private static final String PREFS = "blur_diagnostics";
 
@@ -62,7 +62,7 @@ final class Diagnostics {
 
     static String summary(Context context) {
         GpuDrivers.Driver driver = GpuDrivers.selected(context);
-        return "NFS Most Wanted Android Evolved " + ReleaseUpdates.installed(context)
+        return "Blur Android Evolved " + ReleaseUpdates.installed(context)
                 + "\nTeléfono: " + Build.MANUFACTURER + " " + Build.MODEL
                 + "\nAndroid: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
                 + "\nSoC: " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE)
@@ -76,7 +76,7 @@ final class Diagnostics {
         if (old != null) for (File file : old)
             if (file.isFile() && file.lastModified() < System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7)) file.delete();
         String date = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        File report = new File(directory, "NFSMW-diagnostico-" + date + ".zip");
+        File report = new File(directory, "Blur-diagnostico-" + date + ".zip");
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(report))) {
             StringBuilder info = new StringBuilder(summary(context));
             info.append("Fecha: ").append(new Date()).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS))
@@ -130,7 +130,7 @@ final class Diagnostics {
         }
         try {
             text.append(new String(gameLog ? logcat(0, "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S")
-                    : logcat(0, "NFSMW:I", "DXVK:W", "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S"), StandardCharsets.UTF_8));
+                    : logcat(0, "BLUR:I", "DXVK:W", "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S"), StandardCharsets.UTF_8));
         } catch (IOException error) {
             text.append(error);
         }
@@ -141,7 +141,7 @@ final class Diagnostics {
     private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
             "stopped|boundary|pendiente|unresolved|stall|  thread |FATAL|Fatal|SIGSEGV|SIGBUS|abort|DeadSystem|E DXVK|MessageBox"
             // Native crash frames inside our libraries (symbolized later with symbols-vX.Y.Z).
-            + "|#[01][0-9] pc [0-9a-f]+ .*libnfsmw");
+            + "|#[01][0-9] pc [0-9a-f]+ .*libblur");
     // Per-frame or per-file chatter that crowds out the useful part of the tail.
     private static final java.util.regex.Pattern NOISE = java.util.regex.Pattern.compile(
             "Guest file |touch DIK|Keyboard buffered|D3D9 COM|Guest timer|Guest import|Guest LoadLibrary d3d9|VirtualProtect|presentation|Audio producer|Audio mix|Audio health|Keyboard snapshot");
@@ -164,7 +164,7 @@ final class Diagnostics {
         for (String line : logTail(context).split("\n")) {
             if (line.contains("presentation")) lastFrame = compact(line);
             if (KEY_LINE.matcher(line).find()) key.add(compact(line));
-            else if (line.contains(" NFSMW ") && !NOISE.matcher(line).find()) tail.add(compact(line));
+            else if (line.contains(" BLUR ") && !NOISE.matcher(line).find()) tail.add(compact(line));
         }
         if (key.size() > 35) key = key.subList(key.size() - 35, key.size());
         if (tail.size() > 60) tail = tail.subList(tail.size() - 60, tail.size());
@@ -184,12 +184,12 @@ final class Diagnostics {
         }
     }
 
-    /** Copies the report to Download/NFSMW (MediaStore: an app needs no permission for its own files). */
+    /** Copies the report to Download/Blur (MediaStore: an app needs no permission for its own files). */
     static String saveToDownloads(Context context, File report) throws IOException {
         android.content.ContentValues values = new android.content.ContentValues();
         values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, report.getName());
         values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
-        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/NFSMW");
+        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/Blur");
         android.content.ContentResolver resolver = context.getContentResolver();
         Uri target = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
         if (target == null) throw new IOException("No se pudo crear el archivo en Descargas.");
@@ -202,7 +202,7 @@ final class Diagnostics {
             resolver.delete(target, null, null);
             throw error;
         }
-        return "Descargas/NFSMW/" + report.getName();
+        return "Descargas/Blur/" + report.getName();
     }
 
     private static void add(ZipOutputStream zip, String name, byte[] data) throws IOException {

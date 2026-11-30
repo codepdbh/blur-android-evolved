@@ -82,7 +82,7 @@ struct Renderer {
     void start(ANativeWindow* window) {
         const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.pApplicationName = "NFSMW Vulkan 1.1 bootstrap";
+        app.pApplicationName = "Blur Vulkan 1.1 bootstrap";
         app.apiVersion = VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app; ci.enabledExtensionCount = 2; ci.ppEnabledExtensionNames = extensions;
@@ -442,7 +442,7 @@ void android_main(android_app* app) {
             auto status=host.guestWorker.status();
             if(status!=host.guestStatus){
                 host.guestStatus=status;
-                showStatus(app,("Datos accesibles: memoria interna/nfsmw\nVulkan 1.1: presentación activa\n"+status).c_str());
+                showStatus(app,("Datos accesibles: memoria interna/blur\nVulkan 1.1: presentación activa\n"+status).c_str());
             }
             if (host.renderer.device&&!host.renderer.draw()) host.renderer.stop();
         } catch (const std::exception& e) {

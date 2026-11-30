@@ -40,4 +40,8 @@ target_include_directories(Blur-Recompiled PRIVATE ${INCLUDES})
 target_compile_definitions(Blur-Recompiled PRIVATE ${DEFINITIONS})
 target_compile_options(Blur-Recompiled PRIVATE /O2 /W3 /Zi)
 target_link_options(Blur-Recompiled PRIVATE /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
+# Blur.exe imports MSVCR90.dll, a side-by-side assembly: the host's activation
+# context must name it or LoadLibrary("MSVCR90.dll") fails during import binding.
+target_link_options(Blur-Recompiled PRIVATE /MANIFEST:EMBED
+  "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.VC90.CRT' version='9.0.21022.8' processorArchitecture='x86' publicKeyToken='1fc8b3b9a1e18e3b'")
 target_link_libraries(Blur-Recompiled PRIVATE kernel32 user32 winmm dbghelp ws2_32)

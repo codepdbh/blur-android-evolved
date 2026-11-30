@@ -24,7 +24,7 @@ import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
 import android.util.DisplayMetrics;
 
-/** Storage permission gateway for the fixed Internal storage/nfsmw directory. */
+/** Storage permission gateway for the fixed Internal storage/blur directory. */
 public final class GameActivity extends NativeActivity {
     static { System.loadLibrary("blur_android"); }
     private boolean requested;
@@ -255,7 +255,7 @@ public final class GameActivity extends NativeActivity {
         status.setBackgroundColor(0xb0000000);
         status.setTextSize(18);
         status.setPadding(24, 16, 24, 16);
-        status.setText("NFS Most Wanted Android Evolved\nComprobando memoria interna/nfsmw…");
+        status.setText("Blur Android Evolved\nComprobando memoria interna/blur…");
         // NativeActivity gives its main window surface to Vulkan; use a separate
         // non-interactive popup surface for the diagnostic text.
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -271,12 +271,12 @@ public final class GameActivity extends NativeActivity {
         runOnUiThread(() -> {
             if (statusHideTask != null) status.removeCallbacks(statusHideTask);
             if (message.contains("Ejecutando entrada CRT")) {
-                status.setText("NFS Most Wanted Android Evolved\n" + message);
+                status.setText("Blur Android Evolved\n" + message);
                 statusHideTask = () -> {statusHidden=true;if(statusWindow.isShowing())statusWindow.dismiss();};
                 status.postDelayed(statusHideTask, 8000);
             } else {
                 statusHidden=false;
-                status.setText("NFS Most Wanted Android Evolved\n" + message);
+                status.setText("Blur Android Evolved\n" + message);
                 if (!statusWindow.isShowing() && hasWindowFocus())
                     statusWindow.showAtLocation(getWindow().getDecorView(), Gravity.TOP | Gravity.START, 0, 0);
             }
@@ -311,7 +311,7 @@ public final class GameActivity extends NativeActivity {
         if (lanBroadcasts == null) {
             android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
             if (wifi == null) return;
-            lanBroadcasts = wifi.createMulticastLock("nfsmw-lan");
+            lanBroadcasts = wifi.createMulticastLock("blur-lan");
             lanBroadcasts.setReferenceCounted(false);
         }
         if (hold) lanBroadcasts.acquire(); else lanBroadcasts.release();
@@ -346,7 +346,7 @@ public final class GameActivity extends NativeActivity {
                     && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
         if (!allowed && !requested) {
             requested = true;
-            Toast.makeText(this, tr("Permite acceso a archivos para leer la carpeta nfsmw de la memoria interna"), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("Permite acceso a archivos para leer la carpeta blur de la memoria interna"), Toast.LENGTH_LONG).show();
             if (Build.VERSION.SDK_INT >= 30) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName())));

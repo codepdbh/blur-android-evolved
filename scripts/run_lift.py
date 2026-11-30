@@ -83,6 +83,9 @@ def restore_seeds(dis, iat, funcs, seeds):
 
 
 def cmd_catalog(exe, seeds_path, out, seeds_only=False):
+    import blur_pe
+    blur_pe.compact_instructions()
+    blur_pe.memory_guard()
     info = analyze_pe(exe)
     iat = build_iat_map(info)
     data = open(exe, "rb").read()

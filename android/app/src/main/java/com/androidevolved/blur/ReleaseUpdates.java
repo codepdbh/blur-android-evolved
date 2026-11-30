@@ -16,13 +16,13 @@ import javax.net.ssl.HttpsURLConnection;
 
 /** Optional official GitHub updates. No APK is installed or downloaded in the background. */
 final class ReleaseUpdates {
-    private static final String REPO = "https://github.com/codepdbh/nfsmwpc-recompiled/";
-    private static final String API = "https://api.github.com/repos/codepdbh/nfsmwpc-recompiled/releases/latest";
+    private static final String REPO = "https://github.com/codepdbh/blur-android-evolved/";
+    private static final String API = "https://api.github.com/repos/codepdbh/blur-android-evolved/releases/latest";
     static final class Result {
         final String tag, url, error;
         Result(String tag, String url, String error) { this.tag = tag; this.url = url; this.error = error; }
     }
-    static SharedPreferences prefs(Context context) { return context.getSharedPreferences("nfsmw_updates", 0); }
+    static SharedPreferences prefs(Context context) { return context.getSharedPreferences("blur_updates", 0); }
     static String installed(Context context) {
         try { return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName; }
         catch (Exception ignored) { return "0.0.0"; }
@@ -72,10 +72,10 @@ final class ReleaseUpdates {
             String notes = null;
             try {
                 HttpsURLConnection connection = (HttpsURLConnection) new URL(
-                        "https://api.github.com/repos/codepdbh/nfsmwpc-recompiled/releases/tags/v" + Uri.encode(version)).openConnection();
+                        "https://api.github.com/repos/codepdbh/blur-android-evolved/releases/tags/v" + Uri.encode(version)).openConnection();
                 connection.setConnectTimeout(6000); connection.setReadTimeout(6000);
                 connection.setRequestProperty("Accept", "application/vnd.github+json");
-                connection.setRequestProperty("User-Agent", "NFSMW-Android-Evolved/" + version);
+                connection.setRequestProperty("User-Agent", "Blur-Android-Evolved/" + version);
                 try {
                     if (connection.getResponseCode() == 200) {
                         ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -116,7 +116,7 @@ final class ReleaseUpdates {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(API).openConnection();
         connection.setConnectTimeout(6000); connection.setReadTimeout(6000);
         connection.setRequestProperty("Accept", "application/vnd.github+json");
-        connection.setRequestProperty("User-Agent", "NFSMW-Android-Evolved/" + installed(context));
+        connection.setRequestProperty("User-Agent", "Blur-Android-Evolved/" + installed(context));
         connection.setRequestProperty("X-GitHub-Api-Version", "2026-03-10");
         try {
             int code = connection.getResponseCode();

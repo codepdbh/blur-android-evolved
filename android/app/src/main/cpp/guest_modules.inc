@@ -62,7 +62,7 @@ uint32_t loadGuestModule(const std::string& name){
     for(auto& candidate:guestModuleSpecs)if(name==candidate.name)spec=&candidate;
     if(!spec)return 0;
     if(!spec->lifted){NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","%s: this build has no lifted code for it",name.c_str());return 0;}
-    std::ifstream stream(gamePath(std::string("C:\\nfsmw\\")+name),std::ios::binary);
+    std::ifstream stream(gamePath(std::string("C:\\blur\\")+name),std::ios::binary);
     if(!stream){NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","%s is missing from the game folder",name.c_str());return 0;}
     std::vector<unsigned char> file((std::istreambuf_iterator<char>(stream)),{});
     auto dos=fileStruct<pe_dos_header>(file,0);
@@ -134,7 +134,7 @@ bool freeGuestModule(uint32_t handle){
 void bindDeferredModuleImports(){
     for(auto& item:deferredModuleImports){
         uint32_t handle=loadGuestModule(item.dll),va=0;
-        if(!handle)throw GuestStop(item.dll+" is required: copy it into the nfsmw folder (DirectX runtime, from Windows/SysWOW64)");
+        if(!handle)throw GuestStop(item.dll+" is required: copy it into the blur folder (DirectX runtime, from Windows/SysWOW64)");
         if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name);
         write32(item.slot,va);
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(NFSMWAndroidBootstrap C CXX)
+project(BlurAndroidEvolved C CXX)
 if(NOT ANDROID OR NOT (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "armeabi-v7a"))
     message(FATAL_ERROR "This target requires Android arm64-v8a or armeabi-v7a")
 endif()
@@ -12,13 +12,13 @@ endif()
 add_library(native_app_glue STATIC "${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c")
 target_include_directories(native_app_glue PUBLIC "${ANDROID_NDK}/sources/android/native_app_glue")
 get_filename_component(NFS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
-set(PCRECOMP "${NFS_ROOT}/../pcrecomp")
+set(PCRECOMP "${NFS_ROOT}/work/pcrecomp" CACHE PATH "pcrecomp with the NFS patch series")
 # Shared with the NFSU2 port: its prepared DXVK tree and pinned libadrenotools (sibling checkout).
-set(NFSU2_ROOT "${NFS_ROOT}/../nfsu2-recompiled" CACHE PATH "nfsu2-recompiled checkout")
-set(DXVK_SOURCE "${NFSU2_ROOT}/build/dxvk-source" CACHE PATH "Prepared DXVK native source")
+set(NFSU2_ROOT "${NFS_ROOT}/references/nfsu2-recompiled" CACHE PATH "nfsu2-recompiled checkout (read-only)")
+set(DXVK_SOURCE "${NFS_ROOT}/work/dxvk-source" CACHE PATH "Prepared DXVK native source")
 set(DXVK_ANDROID_STATIC ON CACHE BOOL "Link into application" FORCE)
 add_subdirectory("${NFSU2_ROOT}/ports/dxvk_android" "${CMAKE_CURRENT_BINARY_DIR}/dxvk")
-set(GEN_DIR "${NFS_ROOT}/src/recomp/gen")
+set(GEN_DIR "${NFS_ROOT}/recomp/gen")
 file(GLOB GEN_SOURCES CONFIGURE_DEPENDS "${GEN_DIR}/recomp_*.c")
 if(NOT GEN_SOURCES)
     message(FATAL_ERROR "Generate the local game C first; see the project README")
@@ -43,35 +43,25 @@ foreach(source IN LISTS GEN_SOURCES)
         list(APPEND ANDROID_GEN_SOURCES "${source}")
     endif()
 endforeach()
-# server.dll (EA's LAN game server) lifted from a copy relocated to its guest
-# base: scripts/prepare_module.py + run_lift.py --prefix server_. LAN hosting
-# requires it; do not silently produce an APK with a missing server module.
-set(SERVER_GEN_DIR "${NFS_ROOT}/src/recomp/gen_server")
-file(GLOB SERVER_GEN_SOURCES CONFIGURE_DEPENDS "${SERVER_GEN_DIR}/server_recomp_*.c")
-if(NOT SERVER_GEN_SOURCES)
-    message(FATAL_ERROR "Missing LAN server code: run scripts/prepare_server.py with your server.dll")
-endif()
-list(APPEND ANDROID_GEN_SOURCES ${SERVER_GEN_SOURCES})
-# x86 routines of EA's sound banks, lifted from the local Sound/**.abk
-# (scripts/abk_module.py + run_lift.py --prefix abk_; see src/runtime/nfs_abk.h).
-# d3dx9_26.dll (DirectX runtime) lifted as a module: speed.exe imports its
-# effect framework and math, and Android has no D3DX.
-set(D3DX_GEN_DIR "${NFS_ROOT}/src/recomp/gen_d3dx")
+# d3dx9_42.dll (DirectX runtime, the player's copy) lifted as a module: Blur.exe
+# imports its math, texture loaders and D3DXCompileShader; Android has no D3DX.
+set(D3DX_GEN_DIR "${NFS_ROOT}/recomp/gen_d3dx")
 file(GLOB D3DX_GEN_SOURCES CONFIGURE_DEPENDS "${D3DX_GEN_DIR}/d3dx_recomp_*.c")
 if(NOT D3DX_GEN_SOURCES)
-    message(FATAL_ERROR "No d3dx9_26 code in ${D3DX_GEN_DIR}: prepare_module.py + run_lift.py --seeds-only/--prefix d3dx_")
+    message(FATAL_ERROR "No d3dx9_42 code in ${D3DX_GEN_DIR}: prepare_module.py + run_lift.py --seeds-only/--prefix d3dx_")
 endif()
 list(APPEND ANDROID_GEN_SOURCES ${D3DX_GEN_SOURCES})
-set(ABK_GEN_DIR "${NFS_ROOT}/src/recomp/gen_abk")
-file(GLOB ABK_GEN_SOURCES CONFIGURE_DEPENDS "${ABK_GEN_DIR}/abk_*.c")
-if(NOT ABK_GEN_SOURCES)
-    message(FATAL_ERROR "No sound-bank code in ${ABK_GEN_DIR}: run scripts/abk_module.py and run_lift.py --prefix abk_")
+# binkw32.dll (from the game folder) lifted as a module for the intro/tutorial movies.
+set(BINK_GEN_DIR "${NFS_ROOT}/recomp/gen_bink")
+file(GLOB BINK_GEN_SOURCES CONFIGURE_DEPENDS "${BINK_GEN_DIR}/bink_recomp_*.c")
+if(NOT BINK_GEN_SOURCES)
+    message(FATAL_ERROR "No binkw32 code in ${BINK_GEN_DIR}: prepare_module.py + run_lift.py --prefix bink_")
 endif()
-list(APPEND ANDROID_GEN_SOURCES ${ABK_GEN_SOURCES})
+list(APPEND ANDROID_GEN_SOURCES ${BINK_GEN_SOURCES})
 set_property(GLOBAL PROPERTY JOB_POOLS guest_compile=4)
 add_library(nfs_guest OBJECT ${ANDROID_GEN_SOURCES})
 set_property(TARGET nfs_guest PROPERTY JOB_POOL_COMPILE guest_compile)
-target_include_directories(nfs_guest PRIVATE "${PCRECOMP}/runtime/recomp32" "${GEN_DIR}" "${SERVER_GEN_DIR}" "${NFS_ROOT}/src/runtime")
+target_include_directories(nfs_guest PRIVATE "${NFS_ROOT}/runtime/common" "${PCRECOMP}/runtime/recomp32" "${GEN_DIR}")
 # RECOMP_LOCAL_REGS: guest registers live in locals of each lifted function
 # (written back at every call and return) so they stay in ARM64 registers.
 # RECOMP_MEM_QUAL=: guest memory accesses are not volatile; -fno-strict-aliasing
@@ -86,7 +76,7 @@ target_compile_definitions(nfs_guest PRIVATE RECOMP_STRICT_ICALL RECOMP_LOCAL_RE
 # retain unwind tables so unsupported HLE paths can exit to the host cleanly.
 target_compile_options(nfs_guest PRIVATE -O2 -w -fwrapv -fno-strict-aliasing -fexceptions -ffp-contract=off
     -include "${CMAKE_CURRENT_SOURCE_DIR}/arm64_guest.h")
-# The ~27,700 lifted functions are internal to the library: hidden visibility
+# The lifted functions are internal to the library: hidden visibility
 # turns their cross-file calls from PLT stubs into direct calls, and ThinLTO
 # (as in the MW port) can inline small game functions across the generated
 # files, which also removes their guest register save/reload. No debug info:
@@ -111,14 +101,11 @@ endif()
 add_library(blur_diagnostics SHARED gpu_probe.cpp vulkan_driver.cpp)
 target_link_libraries(blur_diagnostics PRIVATE android log dl)
 target_compile_options(blur_diagnostics PRIVATE -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers)
-add_library(blur_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" "${NFS_ROOT}/src/runtime/abk_code.c" $<TARGET_OBJECTS:nfs_guest>)
+add_library(blur_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/runtime/common/blur_setjmp.c" $<TARGET_OBJECTS:nfs_guest>)
 target_include_directories(blur_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
-target_include_directories(blur_android PRIVATE "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFS_ROOT}/src/runtime" "${NFSU2_ROOT}/src/runtime")
+target_include_directories(blur_android PRIVATE "${NFS_ROOT}/runtime/common" "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFSU2_ROOT}/src/runtime")
 target_compile_definitions(blur_android PRIVATE RECOMP_STRICT_ICALL RECOMP_X87_WINDOW)
-if(SERVER_GEN_SOURCES)
-    target_compile_definitions(blur_android PRIVATE NFS_SERVER_DLL)
-endif()
 target_compile_features(blur_android PRIVATE cxx_std_17)
 target_compile_definitions(blur_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(blur_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)

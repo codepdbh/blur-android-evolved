@@ -37,16 +37,15 @@ import java.util.concurrent.Executors;
  */
 public final class LauncherActivity extends Activity {
     private static final int REQUEST_DRIVER_ZIP = 45, REQUEST_DRIVER_PROBE = 46;
-    // Launcher accent: Underground orange/red (the NFSU2 port is green).
-    private static final int ACCENT = 0xFFFF7A1A;
-    /** {label, guest language name, LANGUAGES/<file>.bin}. */
+    // Launcher accent: Blur electric blue (violet for highlights).
+    private static final int ACCENT = 0xFF2EC5FF, ACCENT_SOFT = 0x442EC5FF;
+    /** {label, guest language name, marker file}. Blur picks its UI language from the first
+     *  "<language>.txt" marker that exists in the game folder; the runtime presents only the
+     *  chosen marker, without touching the player's files. */
     private static final String[][] LANGUAGES = {
-        {"Español", "Spanish", "Spanish"}, {"English", "English", "English"},
-        {"Français", "French", "French"}, {"Deutsch", "German", "German"},
-        {"Italiano", "Italian", "Italian"}, {"Nederlands", "Dutch", "Dutch"},
-        {"Svenska", "Swedish", "Swedish"}, {"Dansk", "Danish", "Danish"},
-        {"Suomi", "Finnish", "Finnish"}, {"Polski", "Polish", "Polish"},
-        {"한국어", "Korean", "Korean"}, {"中文", "Chinese", "Chinese"}
+        {"English", "English", "english.txt"}, {"Español", "Spanish", "spanish.txt"},
+        {"Français", "French", "french.txt"}, {"Deutsch", "German", "german.txt"},
+        {"Italiano", "Italian", "italian.txt"}
     };
 
     private LinearLayout checksList, optionsList;
@@ -77,7 +76,7 @@ public final class LauncherActivity extends Activity {
                 .setPositiveButton(tr("Aceptar"), (d, which) -> ReleaseUpdates.whatsNewSeen(this))
                 .setNeutralButton(tr("Ver en GitHub"), (d, which) -> {
                     ReleaseUpdates.whatsNewSeen(this);
-                    openUrl(Uri.parse("https://github.com/codepdbh/nfsmwpc-recompiled/releases/tag/v" + Uri.encode(version)));
+                    openUrl(Uri.parse("https://github.com/codepdbh/blur-android-evolved/releases/tag/v" + Uri.encode(version)));
                 })
                 .setOnCancelListener(d -> ReleaseUpdates.whatsNewSeen(this))
                 .show();
@@ -138,7 +137,7 @@ public final class LauncherActivity extends Activity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(dp(14), 0, 0, 0);
-        titles.addView(label("Need for Speed Most Wanted", 18, Color.WHITE, true));
+        titles.addView(label("Blur · Android Evolved", 18, Color.WHITE, true));
         titles.addView(label(tr("PC · recompilado de forma nativa para Android"), 12, 0x99FFFFFF, false));
         header.addView(titles);
         left.addView(header, new LinearLayout.LayoutParams(-1, -2));
@@ -161,7 +160,7 @@ public final class LauncherActivity extends Activity {
         playParams.topMargin = dp(8);
         left.addView(play, playParams);
 
-        access = actionButton(tr("Permitir acceso a memoria interna/nfsmw"), false);
+        access = actionButton(tr("Permitir acceso a memoria interna/blur"), false);
         access.setOnClickListener(view -> requestAccess());
         LinearLayout.LayoutParams accessParams = new LinearLayout.LayoutParams(-1, dp(46));
         accessParams.topMargin = dp(10);
@@ -194,21 +193,23 @@ public final class LauncherActivity extends Activity {
         boolean allowed = allowed();
         File root = gameRoot();
         checksList.removeAllViews();
-        boolean exe = allowed && new File(root, "Speed.exe").isFile();
-        addCheck("Speed.exe", exe, true);
+        boolean exe = allowed && new File(root, "Blur.exe").isFile();
+        addCheck("Blur.exe", exe, true);
         StringBuilder missing = new StringBuilder();
-        for (String folder : new String[] {"GLOBAL", "TRACKS", "CARS", "FRONTEND", "LANGUAGES"})
+        for (String folder : new String[] {"cache", "levels", "UI"})
             if (!(allowed && new File(root, folder).isDirectory())) missing.append(missing.length() == 0 ? "" : ", ").append(folder);
         addCheck(missing.length() == 0 ? tr("Carpetas del juego") : tr("Faltan carpetas: %s", missing), missing.length() == 0, true);
-        boolean language = allowed && !languages().isEmpty();
-        if (exe && !language) addCheck(tr("Falta LANGUAGES/<idioma>.bin"), false, true);
-        boolean ready = exe && language;
+        boolean paks = allowed && new File(root, "cache/root.pak").isFile() && new File(root, "cache/gamedata.pak").isFile();
+        if (exe && !paks) addCheck(tr("Faltan cache/root.pak o cache/gamedata.pak"), false, true);
+        boolean d3dx = allowed && new File(root, "d3dx9_42.dll").isFile();
+        addCheck(d3dx ? "d3dx9_42.dll" : tr("Falta d3dx9_42.dll (Windows/SysWOW64)"), d3dx, true);
+        boolean ready = exe && paks && d3dx && missing.length() == 0;
         if (allowed && !root.isDirectory()) root.mkdirs();  // Show the player where the files go.
         String nested = allowed && !exe ? nestedGameFolder(root) : null;
-        status.setText(!allowed ? tr("Permite el acceso a archivos para leer memoria interna/nfsmw.")
-                : ready ? tr("Memoria interna/nfsmw")
-                : nested != null ? tr("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/nfsmw.", nested)
-                : tr("Copia los archivos de tu juego (Speed.exe y sus carpetas) dentro de:\n%s", root.getAbsolutePath()));
+        status.setText(!allowed ? tr("Permite el acceso a archivos para leer memoria interna/blur.")
+                : ready ? tr("Memoria interna/blur")
+                : nested != null ? tr("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/blur.", nested)
+                : tr("Copia los archivos de tu juego (Blur.exe y sus carpetas) dentro de:\n%s", root.getAbsolutePath()));
         play.setEnabled(ready);
         play.setAlpha(ready ? 1f : .45f);
         access.setVisibility(allowed ? View.GONE : View.VISIBLE);
@@ -234,13 +235,13 @@ public final class LauncherActivity extends Activity {
 
     // ---- Options ---------------------------------------------------------------------------------------
 
-    /** A copy one folder too deep (nfsmw/<game folder>/Speed.exe), a common mistake when copying. */
+    /** A copy one folder too deep (blur/<game folder>/Blur.exe), a common mistake when copying. */
     private static String nestedGameFolder(File root) {
         File[] children = root.listFiles();
         if (children == null) return null;
         for (File child : children)
-            if (child.isDirectory() && (new File(child, "Speed.exe").isFile() || new File(child, "speed.exe").isFile()))
-                return "nfsmw/" + child.getName();
+            if (child.isDirectory() && (new File(child, "Blur.exe").isFile() || new File(child, "blur.exe").isFile()))
+                return "blur/" + child.getName();
         return null;
     }
 
@@ -271,7 +272,7 @@ public final class LauncherActivity extends Activity {
             flag.setPadding(dp(10), dp(10), dp(10), dp(10));
             GradientDrawable bg = new GradientDrawable();
             boolean current = Lang.chosen(this) && Lang.code(this).equals(choice[0]);
-            bg.setColor(current ? 0x44FF7A1A : 0x16FFFFFF);
+            bg.setColor(current ? ACCENT_SOFT : 0x16FFFFFF);
             bg.setStroke(dp(current ? 2 : 1), current ? ACCENT : 0x44FFFFFF);
             bg.setCornerRadius(dp(14));
             flag.setBackground(bg);
@@ -299,8 +300,8 @@ public final class LauncherActivity extends Activity {
     private List<String[]> languages() {
         List<String[]> found = new ArrayList<>();
         File root = gameRoot();
-        for (String[] language : LANGUAGES)
-            if (new File(root, "LANGUAGES/" + language[2] + ".bin").isFile()) found.add(language);
+        // Blur keeps every UI language inside its paks: all markers are selectable.
+        for (String[] language : LANGUAGES) found.add(language);
         return found;
     }
 
@@ -312,7 +313,7 @@ public final class LauncherActivity extends Activity {
 
     private void chooseLanguage() {
         List<String[]> found = allowed() ? languages() : new ArrayList<>();
-        if (found.isEmpty()) { message(tr("Idioma del juego"), tr("No se encontraron idiomas en memoria interna/nfsmw/LANGUAGES.")); return; }
+        if (found.isEmpty()) { message(tr("Idioma del juego"), tr("No se encontraron idiomas.")); return; }
         String[] names = new String[found.size()];
         int checked = 0;
         for (int i = 0; i < names.length; i++) {
@@ -496,7 +497,7 @@ public final class LauncherActivity extends Activity {
     }
 
     /**
-     * Builds the report ZIP, saves it to Download/NFSMW and opens a pre-filled GitHub issue. GitHub
+     * Builds the report ZIP, saves it to Download/Blur and opens a pre-filled GitHub issue. GitHub
      * cannot take an attachment through the link, so the issue already carries a technical summary
      * and the player is told where the ZIP is to attach it.
      */
@@ -589,7 +590,7 @@ public final class LauncherActivity extends Activity {
 
     // ---- Storage ---------------------------------------------------------------------------------------
 
-    private static File gameRoot() { return new File(Environment.getExternalStorageDirectory(), "nfsmw"); }
+    private static File gameRoot() { return new File(Environment.getExternalStorageDirectory(), "blur"); }
 
     private boolean allowed() {
         return Build.VERSION.SDK_INT >= 30 ? Environment.isExternalStorageManager()
