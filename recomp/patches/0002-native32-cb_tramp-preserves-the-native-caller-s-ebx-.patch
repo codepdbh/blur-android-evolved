@@ -1,0 +1,40 @@
+From 43b85130706b843ddd4f3cde89692499b3816aef Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:35:14 -0400
+Subject: [PATCH 2/2] native32: cb_tramp preserves the native caller's
+ ebx/esi/edi/ebp (callbacks entered mid-function by the VEH, e.g. MSVCR90
+ _initterm_e)
+
+---
+ runtime/native32/native32.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index 6cae03d..d51d15e 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -517,12 +517,20 @@ static uint64_t __cdecl cb_run(uint32_t va, uint32_t* sp, uint32_t ecx) {
+ 
+ static __declspec(naked) void cb_tramp(void) {
+     __asm {
+-        mov  edx, esp            ; [ret][args]
++        push ebx                 ; callee-saved registers of the native
++        push esi                 ; caller, kept here explicitly: the VEH
++        push edi                 ; entered this trampoline mid-function
++        push ebp
++        lea  edx, [esp + 16]     ; [ret][args]
+         push ecx
+         push edx
+         push eax                 ; the guest VA, planted by the VEH
+         call cb_run
+         add  esp, 12
++        pop  ebp
++        pop  edi
++        pop  esi
++        pop  ebx
+         pop  ecx                 ; native return address
+         add  esp, edx            ; pop what the guest callee popped
+         jmp  ecx
+-- 
+2.54.0.windows.1
+

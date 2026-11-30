@@ -1,0 +1,26 @@
+From 91c103c9b42a306d62d991a07fd8c867673e9b82 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:16:24 -0400
+Subject: [PATCH 1/2] disasm32: close_dispatch_targets skips extents with no
+ file bytes (multi-section code ranges)
+
+---
+ tools/disasm/disasm32.py | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/tools/disasm/disasm32.py b/tools/disasm/disasm32.py
+index 2026e51..3fcbbbb 100644
+--- a/tools/disasm/disasm32.py
++++ b/tools/disasm/disasm32.py
+@@ -1288,6 +1288,8 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
+                 code = read_va(addr, size)
+             except Exception:
+                 continue
++            if not code:            # read_bytes: None past a section's raw data
++                continue
+             end = addr + size
+             for ins in md.disasm(code, addr):
+                 if ins.mnemonic.split()[-1] not in BRANCH:
+-- 
+2.54.0.windows.1
+
