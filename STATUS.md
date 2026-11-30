@@ -9,8 +9,8 @@ below claims gameplay.
 |---|---|---|
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
-| M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device and presents frame 1 (clear only, 0 draws); then stops on a null read in the race-logic database (see blockers) |
-| M3–M5 First frame, menus, race on host | in progress | first `Present` reached on the host (empty frame); no menu yet |
+| M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
+| M3–M5 First frame, menus, race on host | in progress | the host draws: 3–4 draw calls per frame from frame 60 on (probably the loading screen; not seen yet); no menu yet |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -62,23 +62,36 @@ below claims gameplay.
   oracle look like it "exits 0").
 * FILE log now includes ReadFile / CreateFileMappingA / MapViewOfFile;
   BOOT log records exit/ExitProcess/TerminateProcess with the caller.
+* Direct/indirect call tracer: configure with
+  `-DBLUR_CALLTRACE_GEN="recomp_0139;recomp_0140"` (those generated files
+  are rebuilt with a logging `RECOMP_CALL`/`RECOMP_ICALL`), run with
+  `BLUR_CALLTRACE=<lo>-<hi>`: every call made by a function in that range is
+  logged with its arguments and returned eax. This found the RSA bug below.
+
+## Fixed lifter bugs found on the host (2026-11-30)
+
+* `rep movs` was lifted as `memmove`. With an overlapping forward copy
+  (destination starting inside the source) the CPU spreads the first element;
+  MSVC uses that as a zero-fill. libtommath's Montgomery reduction zeroes its
+  work array that way, so RSA results came out unreduced
+  (`mp_unsigned_bin_size(result)` 0x84 > 0x80), the signature of
+  `gamedata.pak` failed, the archive was not mounted, no XT data loaded and
+  the game crashed in the empty `RLDatabase`. Fixed in pcrecomp
+  (`recomp_rep_movs`, element-wise on harmful overlap); 2,468 sites.
+* Jump tables were read past their end: the reader skipped one non-code
+  slot and took the next one, so `0x005CE690` got foreign code (with `aad`)
+  and was excluded as junk. The reader now uses the `cmp idx, N / ja`
+  range check in front of the `jmp` (exactly N+1 entries).
 
 ## Open blockers / risks
 
-0. **Current stop (host):** `sub_004811A0` reads entry 0 of the
-   `RLDatabase` registry (global 0x01133220), which is empty because no XT
-   data was loaded: the XT loader (0x00B97C90 -> 0x00BCE070 -> 0x00BCDEE0)
-   queues 18 files (`gamedata\Xt\Amax.bin`, `RLDatabase.bin`, ...) and every
-   VFS open (vtable 0x00EFAA08 slot 0 = 0x00CB4D30) returns NULL, while opens
-   of `graphics\...`, `Ui\...` and `cache/gamedata.sig` succeed. So the
-   contents of `gamedata.pak` are not reachable: `gamedata.pak` and
-   `gamedata_boot.pak` are the signed archives (header flags `02 01`, a
-   128-byte `.sig` each); only 256 KB of gamedata.pak is read. Next: the
-   archive constructor 0x00CB61B0 called by the mount 0x00CB1400
-   (TOC read / signature check) - a lifter bug in its bignum or hash code is
-   the main suspect. Native-range bisection is not usable here: native
-   ranges hang (spin-waits under the machine lock) and every hung test
-   process stays stuck in kernel teardown (3 such processes, ~45 MB each).
+0. **Current stop (host):** `sub_005CE3C0` calls `0x005CE690`, which was
+   excluded as "not code" because of the jump-table overrun above. Catalog
+   regenerated with the bounded reader; re-lift in progress. (The previous
+   stop, the empty `RLDatabase`, was the `rep movs` bug and is gone.)
+   Native-range bisection stays unusable: native ranges hang, and every
+   hung test process stays stuck in kernel teardown (3 such processes,
+   ~45 MB each, until the next reboot).
 1. Catalog memory: the first run paged the host (8.8 GB). Rerun with a
    slotted instruction model and a 6 GB guard.
 2. Guest C++ exception dispatch is not implemented (fatal report if thrown).
@@ -87,6 +100,7 @@ below claims gameplay.
 
 ## Next steps
 
-1. Bisect the RLDatabase stop to the mis-lifted function and fix the lifter.
-2. Continue until menus render (draw calls > 0), then a race.
+1. Release the wrongly excluded functions (bounded jump tables) and continue
+   past `0x005CE690`.
+2. Continue until menus render, then a race.
 3. Android: build the APK with the real lifted code and test on the Redmi.

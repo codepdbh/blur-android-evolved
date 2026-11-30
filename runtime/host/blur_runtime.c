@@ -198,6 +198,34 @@ static void watch_t2(void) { watch_log(2); }
 static void watch_t3(void) { watch_log(3); }
 static recomp_func_t const g_watch_thunk[WATCH_N] = { watch_t0, watch_t1, watch_t2, watch_t3 };
 
+/* DIAGNOSTIC: direct-call tracer. Only generated files built through the
+ * BLUR_CALLTRACE_GEN CMake option call this (their RECOMP_CALL is redefined,
+ * see runtime/host/blur_calltrace.h); everything else is untouched. At run
+ * time BLUR_CALLTRACE=<lo>-<hi> logs, for each direct call made BY a function
+ * in [lo, hi), the callee, its first four stack arguments and the eax it
+ * returned. Capped at CALLTRACE_MAX lines. */
+#define CALLTRACE_MAX 40000
+void blur_calltrace(uint32_t caller, const char *callee, uint32_t sp_before) {
+    static uint32_t lo = 1, hi = 0;
+    static volatile LONG lines;
+    if (lo > hi) {
+        const char *e = getenv("BLUR_CALLTRACE");
+        char *end;
+        lo = 0; hi = 0;
+        if (e && *e) { lo = strtoul(e, &end, 16); hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0; }
+    }
+    if (caller - lo >= hi - lo) return;
+    if (InterlockedIncrement(&lines) > CALLTRACE_MAX) return;
+    const uint32_t *a = (const uint32_t *)(uintptr_t)sp_before;
+    fprintf(stderr, "[BLUR:CALL] t%lu %08X -> %s(%08X %08X %08X %08X) ecx=%08X eax=%08X\n", GetCurrentThreadId(),
+            caller, callee, a[0], a[1], a[2], a[3], g_ecx, g_eax);
+}
+void blur_calltrace_va(uint32_t caller, uint32_t va, uint32_t sp_before) {
+    char name[24];
+    snprintf(name, sizeof name, "icall_%08X", va);
+    blur_calltrace(caller, name, sp_before);
+}
+
 static recomp_func_t watch_icall(uint32_t va) {
     if (g_nwatch < 0) {
         g_nwatch = 0;
