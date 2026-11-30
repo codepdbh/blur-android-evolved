@@ -26,9 +26,36 @@ SETJMP_THUNKS = {0x00D449CE}
 
 
 class Lifter(BaseLifter):
+    def lift_function(self, func):
+        # Intra-function `call $+N` (get-EIP and skip-data tricks of the
+        # SecuROM-VM dispatcher added by the unwrapped image): the target is
+        # an instruction of this very function, usually not a block start.
+        self._insn_addrs = {i.address for b in func.blocks.values() for i in b.instructions}
+        self._extra_labels = set()
+        text = super().lift_function(func)
+        for t in sorted(self._extra_labels):
+            if t in self._labels:
+                continue
+            marker = f"/* 0x{t:08X}:"
+            lines = text.split("\n")
+            for k, line in enumerate(lines):
+                if marker in line:
+                    lines.insert(k, f"L_{t:08X}:")
+                    break
+            text = "\n".join(lines)
+        return text
+
     def _lift_instruction(self, insn):
         if insn.mnemonic == 'call':
             target = insn.get_branch_target()
+            nxt = insn.address + insn.size
+            if target is not None and nxt <= target <= nxt + 16 and target in getattr(self, '_insn_addrs', ()):
+                self._flag_state = None
+                cmt = f"/* 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str} (intra-function) */"
+                if target == nxt:
+                    return [f"PUSH32(esp, 0x{nxt:08X}u); {cmt}"]
+                self._extra_labels.add(target)
+                return [f"PUSH32(esp, 0x{nxt:08X}u); goto L_{target:08X}; {cmt}"]
             if target in SETJMP_THUNKS:
                 self._flag_state = None
                 return [

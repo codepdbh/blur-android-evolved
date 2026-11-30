@@ -246,6 +246,9 @@ int main(int argc, char **argv) {
         make_guest_code_executable();
         NFS_LOG(BOOT, "BLUR_NATIVE=1: running the ORIGINAL x86 code natively (oracle mode)");
     }
+    /* The image's loader stub (never run) re-encodes the SecuROM-VM handler
+     * table; do that work here (runtime/common/blur_securom_vm.c). */
+    { extern void blur_securom_vm_init(uint32_t); blur_securom_vm_init(GetCurrentProcessId()); }
     NFS_LOG(BOOT, "entering original entry point 0x%08X", entry);
     nfs_log_flush();
     /* The game runs on its own host thread: every guest call is a host C call,
