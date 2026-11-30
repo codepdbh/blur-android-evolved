@@ -43,7 +43,7 @@ foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/dinput
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_CORE}/${relative}")
 endforeach()
 add_executable(Blur-Recompiled
-  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/host/blur_vm_trace.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c
+  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/host/blur_vm_trace.c runtime/host/blur_shot.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c
   ${SHARED_SOURCES} "${RT}/native32/native32.c"
   "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
   $<TARGET_OBJECTS:blur_generated>)
