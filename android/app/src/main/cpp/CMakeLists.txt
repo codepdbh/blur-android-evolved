@@ -101,7 +101,7 @@ endif()
 add_library(blur_diagnostics SHARED gpu_probe.cpp vulkan_driver.cpp)
 target_link_libraries(blur_diagnostics PRIVATE android log dl)
 target_compile_options(blur_diagnostics PRIVATE -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers)
-add_library(blur_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/runtime/common/blur_setjmp.c" $<TARGET_OBJECTS:nfs_guest>)
+add_library(blur_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/runtime/common/blur_setjmp.c" "${NFS_ROOT}/runtime/common/blur_widescreen.c" $<TARGET_OBJECTS:nfs_guest>)
 target_include_directories(blur_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(blur_android PRIVATE "${NFS_ROOT}/runtime/common" "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFSU2_ROOT}/src/runtime")

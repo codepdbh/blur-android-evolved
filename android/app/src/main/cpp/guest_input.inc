@@ -521,3 +521,30 @@ void testGuestInput(){
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Keyboard buffered input passed: press/release, offsets, user data, peek, consume, overflow and guard");
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Keyboard action switch passed: acquired guard, FORCESAVE remap, driving press/release");
 }
+// XInput 1.3 (Blur reads its pad through XInputGetState #2 / XInputSetState #3).
+// User 0 is the Android pad: an external controller or the touch overlay, both
+// fed into inputPad (DirectInput Xbox layout). It is always connected so the
+// game shows its Xbox glyphs and analog steering/throttle reach it unchanged.
+uint32_t xinputPacket=0;
+int16_t xinputAxis(float v){v=std::max(-1.f,std::min(1.f,v));return int16_t(v<0?v*32768.f:v*32767.f);}
+void xinputGetState(){
+    uint32_t user=arg(0),state=arg(1);
+    if(user!=0||!state){ret(0x48f,2);return;}  // ERROR_DEVICE_NOT_CONNECTED
+    static const uint16_t map[10]={0x1000,0x2000,0x4000,0x8000,0x0100,0x0200,0x0020,0x0010,0x0040,0x0080};
+    uint16_t buttons=0;for(unsigned i=0;i<10;++i)if(inputPad.buttons>>i&1)buttons|=map[i];
+    if(inputPad.hatY<0)buttons|=1;if(inputPad.hatY>0)buttons|=2;if(inputPad.hatX<0)buttons|=4;if(inputPad.hatX>0)buttons|=8;
+    float z=inputPad.axis[2];
+    write32(state,++xinputPacket);
+    auto* p=static_cast<uint8_t*>(ptr(state+4,12));
+    std::memcpy(p,&buttons,2);p[2]=uint8_t(std::max(0.f,-z)*255.f);p[3]=uint8_t(std::max(0.f,z)*255.f);
+    int16_t axes[4]={xinputAxis(inputPad.axis[0]),xinputAxis(-inputPad.axis[1]),xinputAxis(inputPad.axis[3]),xinputAxis(-inputPad.axis[4])};
+    std::memcpy(p+4,axes,8);
+    ret(0,2);
+}
+std::atomic<uint32_t> xinputVibration{0};  // low word: left motor, high: right (read by GameActivity)
+void xinputSetState(){
+    uint32_t user=arg(0),vibration=arg(1);
+    if(user!=0){ret(0x48f,2);return;}
+    if(vibration)xinputVibration=read32(vibration);
+    ret(0,2);
+}

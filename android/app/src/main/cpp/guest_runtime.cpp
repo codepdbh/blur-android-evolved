@@ -459,6 +459,8 @@ recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
     if((dll=="shfolder.dll"||dll=="shell32.dll")&&name=="SHGetFolderPathA")return shellFolderPath;
     if(dll=="dsound.dll"&&(name=="#1"||name=="DirectSoundCreate"))return directSoundCreate;
     if(dll=="dinput8.dll"&&name=="DirectInput8Create")return directInputCreate;
+    if(dll=="xinput1_3.dll"&&(name=="#2"||name=="XInputGetState"))return xinputGetState;
+    if(dll=="xinput1_3.dll"&&(name=="#3"||name=="XInputSetState"))return xinputSetState;
     if(dll=="gdi32.dll"&&name=="DeleteObject")return deleteGdiObject;
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(dll=="d3d9.dll"&&name=="Direct3DCreate9")return direct3DCreate;
@@ -682,18 +684,18 @@ void testGuestCriticalSections(){
 extern "C" const recomp_dispatch_entry_t server_recomp_dispatch_table[];
 extern "C" const uint32_t server_recomp_dispatch_count;
 #endif
-// d3dx9_26.dll lifted at 0x00B00000 (src/recomp/gen_d3dx, run_lift.py --prefix d3dx_).
-extern "C" const recomp_dispatch_entry_t d3dx_recomp_dispatch_table[];
-extern "C" const uint32_t d3dx_recomp_dispatch_count;
+// Lifted guest modules (recomp/gen_{d3dx,bink,crt}, run_lift.py --prefix): see guest_modules.inc.
+extern "C" const recomp_dispatch_entry_t d3dx_recomp_dispatch_table[],bink_recomp_dispatch_table[],crt_recomp_dispatch_table[];
+extern "C" const uint32_t d3dx_recomp_dispatch_count,bink_recomp_dispatch_count,crt_recomp_dispatch_count;
 namespace {
 // Every indirect call and virtual method resolves its target here, so use an
 // open-addressing table (built once, read-only afterwards) instead of a binary
 // search over ~28k entries with a cache miss per step.
 struct DispatchHash {
-    static constexpr uint32_t slots=1u<<17;
+    static constexpr uint32_t slots=1u<<19;
     std::unique_ptr<uint32_t[]> keys{new uint32_t[slots]()};
     std::unique_ptr<recomp_func_t[]> funcs{new recomp_func_t[slots]()};
-    static uint32_t slot(uint32_t va){return (va*0x9e3779b1u)>>15;}
+    static uint32_t slot(uint32_t va){return (va*0x9e3779b1u)>>13;}
     void add(const recomp_dispatch_entry_t* table,uint32_t count){
         for(uint32_t i=0;i<count;++i){
             uint32_t va=table[i].address,s=slot(va);
@@ -703,9 +705,10 @@ struct DispatchHash {
         }
     }
     DispatchHash(){
-        static_assert(slots>2*(41262+9868),"dispatch hash load factor");  // speed.exe + d3dx9_26
         add(recomp_dispatch_table,recomp_dispatch_count);
         add(d3dx_recomp_dispatch_table,d3dx_recomp_dispatch_count);
+        add(bink_recomp_dispatch_table,bink_recomp_dispatch_count);
+        add(crt_recomp_dispatch_table,crt_recomp_dispatch_count);
 #ifdef NFS_SERVER_DLL
         add(server_recomp_dispatch_table,server_recomp_dispatch_count);
 #endif
@@ -727,15 +730,11 @@ extern "C" recomp_func_t recomp_lookup(uint32_t va) {
     static const DispatchHash hash;
     return hash.find(va);
 }
-extern "C" recomp_func_t nfs_abk_lookup(uint32_t va);  // src/runtime/nfs_abk.h
 extern "C" int nfs_guest_readable(uint32_t va,uint32_t n){return memory&&memory->readable(va,n);}
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     if(crtSortTestActive&&va==crtSortTestAddress)return crtQsort;
     if(crtSortTestActive&&va==crtCompareTestAddress)return crtCompareTest;
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;
-    // Routines of EA's sound banks run from the heap: their lifted copies (nfs_abk.h).
-    if((va>=GuestHeaps::firstArena&&va<GuestHeaps::firstArenaEnd)||(va>=GuestHeaps::secondArena&&va-GuestHeaps::secondArena<GuestHeaps::secondArenaSize))
-        if(recomp_func_t fn=nfs_abk_lookup(va))return fn;
     return nfs_override_lookup(va);
 }
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
