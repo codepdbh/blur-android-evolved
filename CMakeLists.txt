@@ -21,7 +21,7 @@ target_compile_options(blur_generated PRIVATE /O1 /w /bigobj /GS- /fp:precise)
 # Reuse the generic observers and shims of the Underground 2 port without
 # modifying it: copy at configure time with this game's identity.
 set(SHARED_SOURCES)
-foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/native_range.c src/platform/nfs_log.c src/shims/win32_shims.c)
+foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/dinput_trace.c src/runtime/native_range.c src/platform/nfs_log.c src/shims/win32_shims.c)
   file(READ "${NFS_CORE}/${relative}" source)
   string(REPLACE "SPEED2.EXE" "BLUR.EXE" source "${source}")
   string(REPLACE "\"SPEED2\"" "\"BLUR\"" source "${source}")
@@ -32,16 +32,16 @@ foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/native
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_CORE}/${relative}")
 endforeach()
 add_executable(Blur-Recompiled
-  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/overrides.c runtime/host/blur_shims.c runtime/common/blur_setjmp.c
+  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c
   ${SHARED_SOURCES} "${RT}/native32/native32.c"
   "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
   $<TARGET_OBJECTS:blur_generated>)
 target_include_directories(Blur-Recompiled PRIVATE ${INCLUDES})
 target_compile_definitions(Blur-Recompiled PRIVATE ${DEFINITIONS})
 target_compile_options(Blur-Recompiled PRIVATE /O2 /W3 /Zi)
-target_link_options(Blur-Recompiled PRIVATE /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
-# Blur.exe imports MSVCR90.dll, a side-by-side assembly: the host's activation
-# context must name it or LoadLibrary("MSVCR90.dll") fails during import binding.
-target_link_options(Blur-Recompiled PRIVATE /MANIFEST:EMBED
-  "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.VC90.CRT' version='9.0.21022.8' processorArchitecture='x86' publicKeyToken='1fc8b3b9a1e18e3b'")
+target_link_options(Blur-Recompiled PRIVATE /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000 /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO /MANIFEST:NO)
+# The VC90 CRT context is activated at run time (main.c): mt.exe cannot embed
+# a manifest into an image this large.
+add_custom_command(TARGET Blur-Recompiled POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+  "${CMAKE_SOURCE_DIR}/runtime/host/blur_host.manifest" "$<TARGET_FILE_DIR:Blur-Recompiled>/blur_host.manifest")
 target_link_libraries(Blur-Recompiled PRIVATE kernel32 user32 winmm dbghelp ws2_32)

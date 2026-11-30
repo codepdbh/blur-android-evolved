@@ -113,6 +113,55 @@ def main(src, workdir="work"):
         if sec_of(v) in (".text", ".8thSin"):
             wrapper_seeds.add(v)
 
+    # 4. push A; jmp B   and   push A; jmp [M]  (after step 3, on the rewritten
+    #    bytes): the same obfuscated call with the callee reached by a jump.
+    #    A lies 4..16 junk bytes after the sequence. Rewritten in place as
+    #    call B; jmp A  (5+5 bytes)  and  call [M]; jmp A  (6+5 bytes).
+    pushjmp, pushjmpi = [], []
+    for s in (text, wrap):
+        lo = s.PointerToRawData
+        hi = lo + s.SizeOfRawData
+        base = ib + s.VirtualAddress
+        seg = bytes(data[lo:hi])
+        for m in re.finditer(rb"\x68(....)\xe9(....)", seg, re.S):
+            site = base + m.start()
+            a = struct.unpack("<I", m.group(1))[0]
+            b = site + 10 + struct.unpack("<i", m.group(2))[0]
+            if not (site + 10 < a <= site + 10 + 40) or sec_of(b) not in (".text", ".8thSin"):
+                continue
+            fo = lo + m.start()
+            data[fo] = 0xE8
+            struct.pack_into("<i", data, fo + 1, b - (site + 5))
+            data[fo + 5] = 0xE9
+            struct.pack_into("<i", data, fo + 6, a - (site + 10))
+            pushjmp.append([site, a, b])
+        seg = bytes(data[lo:hi])
+        for m in re.finditer(rb"\x68(....)\xff\x25(....)", seg, re.S):
+            site = base + m.start()
+            a = struct.unpack("<I", m.group(1))[0]
+            if not (site + 11 < a <= site + 11 + 40):
+                continue
+            fo = lo + m.start()
+            mem = m.group(2)
+            data[fo:fo + 6] = b"\xff\x15" + mem
+            data[fo + 6] = 0xE9
+            struct.pack_into("<i", data, fo + 7, a - (site + 11))
+            pushjmpi.append([site, a, struct.unpack("<I", mem)[0]])
+        # push A; push dword [M]; ret  ->  call [M]; jmp A; nop   (12 bytes)
+        seg = bytes(data[lo:hi])
+        for m in re.finditer(rb"\x68(....)\xff\x35(....)\xc3", seg, re.S):
+            site = base + m.start()
+            a = struct.unpack("<I", m.group(1))[0]
+            if not (site + 12 < a <= site + 12 + 40):
+                continue
+            fo = lo + m.start()
+            mem = m.group(2)
+            data[fo:fo + 6] = b"\xff\x15" + mem
+            data[fo + 6] = 0xE9
+            struct.pack_into("<i", data, fo + 7, a - (site + 11))
+            data[fo + 11] = 0x90
+            pushjmpi.append([site, a, struct.unpack("<I", mem)[0]])
+
     # 1. entry point
     ep_off = pe.OPTIONAL_HEADER.get_file_offset() + 16  # AddressOfEntryPoint
     struct.pack_into("<I", data, ep_off, OEP - ib)
@@ -137,10 +186,10 @@ def main(src, workdir="work"):
                        characteristics=s.Characteristics, entropy=round(s.get_entropy(), 3)) for n, s in secs.items()],
         imports={k: sorted(set(v)) for k, v in imports.items()},
         version_resources=versions,
-        deobfuscation=dict(push_push_ret=len(pushret), slot_stubs=len(stubs), wrapper_seeds=len(wrapper_seeds)),
+        deobfuscation=dict(push_push_ret=len(pushret), slot_stubs=len(stubs), push_jmp=len(pushjmp), push_jmp_mem=len(pushjmpi), wrapper_seeds=len(wrapper_seeds)),
         analysis_sha256=hashlib.sha256(bytes(data)).hexdigest())
     (out / "binary.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
-    (out / "deobfuscation.json").write_text(json.dumps(dict(push_push_ret=pushret, slot_stubs=stubs)), encoding="utf-8")
+    (out / "deobfuscation.json").write_text(json.dumps(dict(push_push_ret=pushret, slot_stubs=stubs, push_jmp=pushjmp, push_jmp_mem=pushjmpi)), encoding="utf-8")
     (out / "wrapper_seeds.json").write_text(json.dumps(
         [{"address": v, "note": "SecuROM slot table target"} for v in sorted(wrapper_seeds)], indent=0), encoding="utf-8")
     print(json.dumps({k: v for k, v in report.items() if k not in ("sections", "imports")}, indent=1))

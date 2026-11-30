@@ -197,6 +197,21 @@ int main(int argc, char **argv) {
     SetCurrentDirectoryA(g_nfs_game_root);
     NFS_LOG(BOOT, "GAME_ROOT = %s", g_nfs_game_root);
 
+    /* Blur.exe imports MSVCR90.dll (side-by-side assembly): bind it under an
+     * activation context naming Microsoft.VC90.CRT (blur_host.manifest). */
+    {
+        char manifest[MAX_PATH], *slash;
+        GetModuleFileNameA(NULL, manifest, MAX_PATH);
+        slash = strrchr(manifest, '\\');
+        if (slash) strcpy(slash + 1, "blur_host.manifest");
+        ACTCTXA ctx = { sizeof ctx };
+        ctx.lpSource = manifest;
+        HANDLE h = CreateActCtxA(&ctx);
+        ULONG_PTR cookie;
+        if (h == INVALID_HANDLE_VALUE || !ActivateActCtx(h, &cookie))
+            NFS_LOG(BOOT, "VC90 CRT activation context failed (%lu): %s", GetLastError(), manifest);
+    }
+
     /* 3. Machine, image, imports */
     native32_init();
     nfs_install_crash_handler();
