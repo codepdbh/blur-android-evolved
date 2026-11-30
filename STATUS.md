@@ -8,10 +8,10 @@ below claims gameplay.
 | Milestone | State | Evidence |
 |---|---|---|
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
-| M1 Recompilation | in progress | analysis copy + deobfuscation done; catalog running |
-| M2 Windows host | in progress | host sources adapted (`runtime/host`, `CMakeLists.txt`); not yet compiled (needs lift) |
+| M1 Recompilation | in progress | 95,144 functions lifted, 0 failures (previous pass); re-cataloguing after finding 2,328 more disguised calls |
+| M2 Windows host | in progress | builds and links (MSVC x86, 35M lines); boots from OEP, binds 1,094 imports (0 unresolved), runs CRT static initializers; stops at a stack imbalance caused by `push A; jmp B` obfuscation (fixed in the analysis copy, re-lift pending) |
 | M3–M5 First frame, menus, race on host | not started | |
-| M6 Android build | prepared | Android project imported and renamed; DXVK 1.9.2b prepared, 54 internal shaders built with NDK glslc |
+| M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
 ## Environment
