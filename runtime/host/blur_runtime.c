@@ -93,6 +93,21 @@ void nfs_report(const char *why, const void *host_ctx) {
         out(f, "  %08X  %08X%s", a, v, code ? "  <- code" : "");
     }
 
+    /* DIAGNOSTIC: BLUR_CRASH_DUMP=<hex va>:<hex len>[,...] adds guest memory. */
+    for (const char *s = getenv("BLUR_CRASH_DUMP"); s && *s;) {
+        char *e;
+        uint32_t va = (uint32_t)strtoul(s, &e, 16), len = 0x40;
+        if (e == s) break;
+        if (*e == ':') len = (uint32_t)strtoul(e + 1, &e, 16);
+        out(f, "guest memory %08X+%X:", va, len);
+        for (uint32_t o = 0; o < len; o += 16) {
+            if (!readable(va + o, 16)) { out(f, "  %08X  <unreadable>", va + o); break; }
+            const uint32_t *w = (const uint32_t *)(uintptr_t)(va + o);
+            out(f, "  %08X  %08X %08X %08X %08X", va + o, w[0], w[1], w[2], w[3]);
+        }
+        s = (*e == ',') ? e + 1 : e;
+    }
+
     out(f, "last indirect calls (newest first; %u total):", g_icall_count);
     for (uint32_t i = 1; i <= 32 && i <= g_icall_trace_idx; i++) {
         uint32_t k = (g_icall_trace_idx - i) & (ICALL_TRACE_SIZE - 1);
@@ -143,9 +158,69 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from) {
 }
 
 /* ---- manual overrides ---- */
+/* DIAGNOSTIC: BLUR_WATCH_ICALL=<hex va>[,<hex va>...] (up to 4) logs every
+ * indirect call/jump to one of those guest addresses. The lookup hands back
+ * a thunk that runs after the call site spilled its registers, so the logged
+ * ecx and stack words (esp+4.. are a call's arguments) are current. */
+#define WATCH_N 4
+static uint32_t g_watch[WATCH_N];
+static int g_nwatch = -1;
+
+static void watch_log(int i) {
+    extern uint32_t g_esp, g_ecx;
+    const uint32_t *sp = (const uint32_t *)(uintptr_t)g_esp;
+    fprintf(stderr, "[BLUR:WATCH] t%lu icall %08X from sub_%08X ecx=%08X args %08X %08X %08X %08X\n",
+            GetCurrentThreadId(), g_watch[i], g_cur_func, g_ecx, sp[1], sp[2], sp[3], sp[4]);
+    fflush(stderr);
+    recomp_func_t fn = recomp_lookup(g_watch[i]);
+    if (!fn) { extern void blur_fatal(const char *, uint32_t, uint32_t); blur_fatal("BLUR_WATCH_ICALL target is not a lifted function", g_watch[i], 0); }
+    fn();
+}
+static void watch_t0(void) { watch_log(0); }
+static void watch_t1(void) { watch_log(1); }
+static void watch_t2(void) { watch_log(2); }
+static void watch_t3(void) { watch_log(3); }
+static recomp_func_t const g_watch_thunk[WATCH_N] = { watch_t0, watch_t1, watch_t2, watch_t3 };
+
+static recomp_func_t watch_icall(uint32_t va) {
+    if (g_nwatch < 0) {
+        g_nwatch = 0;
+        const char *s = getenv("BLUR_WATCH_ICALL");
+        while (s && *s && g_nwatch < WATCH_N) {
+            char *end;
+            uint32_t v = (uint32_t)strtoul(s, &end, 16);
+            if (end == s) break;
+            g_watch[g_nwatch++] = v;
+            s = (*end == ',') ? end + 1 : end;
+        }
+    }
+    for (int i = 0; i < g_nwatch; i++)
+        if (g_watch[i] == va) return g_watch_thunk[i];
+    return 0;
+}
+
+/* DIAGNOSTIC (BLUR_NATIVE_RANGE bisection only): lifted code reaching a guest
+ * address that has no lifted entry (SecuROM splits functions: a lifted chunk
+ * jumps back into the middle of a function that runs natively) runs that
+ * address as the original code. Off unless a native range is set. */
+static __declspec(thread) uint32_t t_native_target;
+static void native_target_thunk(void) {
+    extern void recomp_run_native(uint32_t va);
+    recomp_run_native(t_native_target);
+}
+static recomp_func_t native_range_unlifted(uint32_t va) {
+    extern uint32_t g_native_lo, g_native_hi;
+    if (g_native_hi <= g_native_lo || va < 0x00401000u || va >= 0x020CE000u) return 0;
+    if (recomp_lookup(va)) return 0;
+    t_native_target = va;
+    return native_target_thunk;
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t va) {
     { extern void blur_vm_trace_lifted(uint32_t); blur_vm_trace_lifted(va); }
-    return (recomp_func_t)nfs_override_lookup(va);
+    if (g_nwatch) { recomp_func_t w = watch_icall(va); if (w) return w; }
+    recomp_func_t o = (recomp_func_t)nfs_override_lookup(va);
+    return o ? o : native_range_unlifted(va);
 }
 
 /* ---- host exceptions ----
@@ -223,4 +298,30 @@ void blur_guest_tls_init(void) {
     native32_tib_hook = guest_tib_tls;
     NFS_LOG(BOOT, "guest static TLS: template %08X+%u, zero fill %u, index at %08X",
             g_tls_start, g_tls_size, g_tls_zero, g_tls_index_va);
+}
+
+/* DIAGNOSTIC (BLUR_NATIVE_RANGE bisection only): native code in the range
+ * may jump to guest code that has no lifted entry (an atexit thunk, the middle
+ * of a function split by SecuROM). native32 can only redirect execute faults
+ * to lifted entries, so such a page is made executable and runs as the
+ * original code too. Every page widened this way is logged: the bisection
+ * result covers the range plus those pages. */
+static LONG CALLBACK native_range_widen_veh(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    uint32_t pc = (uint32_t)(uintptr_t)er->ExceptionAddress;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->ExceptionInformation[0] != 8)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (pc < 0x00401000u || pc >= 0x020CE000u || recomp_lookup(pc))
+        return EXCEPTION_CONTINUE_SEARCH;
+    DWORD old;
+    if (!VirtualProtect((void *)(uintptr_t)(pc & ~0xFFFu), 0x1000, PAGE_EXECUTE_READWRITE, &old))
+        return EXCEPTION_CONTINUE_SEARCH;
+    NFS_LOG(BOOT, "BLUR_NATIVE_RANGE: unlifted target %08X, page %08X now runs natively too", pc, pc & ~0xFFFu);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void blur_native_range_widen_init(void) {
+    extern uint32_t g_native_lo, g_native_hi;
+    if (g_native_hi > g_native_lo)
+        AddVectoredExceptionHandler(1, native_range_widen_veh);
 }

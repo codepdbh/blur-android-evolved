@@ -8,9 +8,9 @@ below claims gameplay.
 | Milestone | State | Evidence |
 |---|---|---|
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
-| M1 Recompilation | in progress | 97,526 functions lifted, 0 lift failures, 2,617 data-decoding entries excluded, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
-| M2 Windows host | in progress | builds and links (MSVC x86, 38.8M lines, image base moved to 0x30000000); boots from OEP, binds 1,094 imports, runs CRT static initializers and enters the SecuROM-VM; VM handler sequence verified identical to the original code running natively (oracle) up to the VM exit; fixing the VM's `ret`-as-jump exit |
-| M3–M5 First frame, menus, race on host | not started | |
+| M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
+| M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device and presents frame 1 (clear only, 0 draws); then stops on a null read in the race-logic database (see blockers) |
+| M3–M5 First frame, menus, race on host | in progress | first `Present` reached on the host (empty frame); no menu yet |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -49,7 +49,28 @@ below claims gameplay.
   handler sequence; the same variable without BLUR_NATIVE logs the lifted one
   (`runtime/host/blur_vm_trace.c`, Windows only).
 
+## Host diagnostics (Windows, all opt-in)
+
+* `BLUR_WATCH_ICALL=<va>[,..]` — log indirect calls to up to 4 guest
+  addresses with current ecx and arguments.
+* `BLUR_CRASH_DUMP=<va>:<len>[,..]` — add guest memory to the crash report.
+* `BLUR_NATIVE_RANGE=<lo>-<hi>` — bisection: run that guest range as the
+  original code; unlifted targets reached from it run natively too (logged).
+* `BLUR_INSTANCE_TAG=<x>` — test runs use mutex `BlurMutex.<x>`: a test
+  process stuck in kernel teardown keeps `BlurMutex` alive, and Blur then
+  exits from WinMain at once (seen 2026-11-30; it also made the native
+  oracle look like it "exits 0").
+* FILE log now includes ReadFile / CreateFileMappingA / MapViewOfFile;
+  BOOT log records exit/ExitProcess/TerminateProcess with the caller.
+
 ## Open blockers / risks
+
+0. **Current stop (host):** `sub_004811A0` reads entry 0 of the
+   `RLDatabase` registry (global 0x01133220, RLDatabase.cpp), which is still
+   empty. Entries are added by the XT type "System" field callback
+   (0x004A1D40, message 0) when game-data objects are instanced; it is never
+   called, and `gamedata.pak` is only read for its first 256 KB before the
+   crash. Being bisected with `BLUR_NATIVE_RANGE`.
 
 1. Catalog memory: the first run paged the host (8.8 GB). Rerun with a
    slotted instruction model and a 6 GB guard.
@@ -59,5 +80,6 @@ below claims gameplay.
 
 ## Next steps
 
-1. Finish catalog → lift → compile Windows host → first boot logs.
-2. Fix boot failures (unlifted targets, missing imports) until the first frame.
+1. Bisect the RLDatabase stop to the mis-lifted function and fix the lifter.
+2. Continue until menus render (draw calls > 0), then a race.
+3. Android: build the APK with the real lifted code and test on the Redmi.

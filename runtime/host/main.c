@@ -242,6 +242,7 @@ int main(int argc, char **argv) {
     }
     g_native = getenv("BLUR_NATIVE") && *getenv("BLUR_NATIVE") == '1';
     { extern void nfs_native_range_init(void); nfs_native_range_init(); }
+    { extern void blur_native_range_widen_init(void); blur_native_range_widen_init(); }
     if (g_native) {
         make_guest_code_executable();
         NFS_LOG(BOOT, "BLUR_NATIVE=1: running the ORIGINAL x86 code natively (oracle mode)");
