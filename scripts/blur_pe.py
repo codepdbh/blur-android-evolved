@@ -133,3 +133,28 @@ def memory_guard(limit_gb=None, period=10):
             time.sleep(period)
 
     threading.Thread(target=watch, daemon=True).start()
+
+
+def guard_postprocessing():
+    """A failure in a catalog clean-up pass must not throw away hours of
+    discovery: log it loudly (with traceback) and keep the pass's input."""
+    import traceback
+    import disasm32
+
+    def wrap(name, fallback):
+        orig = getattr(disasm32, name)
+
+        def safe(*a, **k):
+            try:
+                return orig(*a, **k)
+            except Exception:
+                print(f"[!] CATALOG PASS FAILED: {name} -- result kept without it", flush=True)
+                traceback.print_exc()
+                return fallback(*a, **k)
+        setattr(disasm32, name, safe)
+
+    wrap("drop_mid_instruction_entries", lambda *a, **k: set())
+    wrap("interior_starts", lambda *a, **k: set())
+    wrap("eh_entries", lambda *a, **k: set())
+    wrap("clamp_extents", lambda *a, **k: 0)
+    wrap("close_dispatch_targets", lambda *a, **k: 0)
