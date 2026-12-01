@@ -10,7 +10,7 @@ below claims gameplay.
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
-| M3–M5 First frame, menus, race on host | in progress | the host plays the intro movies (Bink), shows the title screen rendered by the engine (394 draws/frame) and, driven by the virtual pad, the first UI screen (welcome + autosave notice); that UI is laid out wrong (overlapping, oversized elements, transition frozen) and does not advance - no menu yet |
+| M3–M5 First frame, menus, race on host | in progress | the host plays the intro movies (Bink), renders the title screen (car, logo, "Pulsa INTRO") and, driven by the virtual pad, the account-creation screen of the front end over the live 3D city background (435 draws/frame), with a correct layout; it reads and writes its save (`%APPDATA%\Bizarre Creations\Blur\savelursave`). No race yet |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -87,18 +87,29 @@ below claims gameplay.
   and was excluded as junk. The reader now uses the `cmp idx, N / ja`
   range check in front of the `jmp` (exactly N+1 entries).
 
+* Instruction-form differential test (`formfuzz`, scratch tool on top of
+  pcrecomp `difftest.py`): every distinct instruction form in the lifted
+  code (696 forms, 556 testable in isolation) against Unicorn with random
+  GPR/XMM/x87 state. Found and fixed: `fsincos` order, `fprem1` rounding,
+  `sar` of bytes/words without sign extension, `cwd` clearing the high half
+  of edx, byte/word `adc`/`sbb` flags, PF after byte/word shifts.
+  Known remaining: imul CF/OF, bt ZF, x87 precision control (Blur creates
+  its device without D3DCREATE_FPU_PRESERVE, so the original runs x87 at
+  24-bit precision; the model always computes at 53).
+
 ## Open blockers / risks
 
-0. **Current stop (host):** the first UI screen after the title (welcome +
-   autosave notice) renders with a broken layout and a frozen transition,
-   and pad presses no longer advance it; the save system (CreateFileW /
-   FindFirstFileW / SHGetSpecialFolderPathW, now logged) is never called.
-   The widescreen layer patches nothing, so this is a lifted-code bug
-   (suspect: float/SSE math in the UI animation). The native oracle
-   (`BLUR_NATIVE=1`) crashes before rendering and cannot be compared.
-   Fixed today: empty `RLDatabase` (`rep movs`), excluded `0x005CE690`
-   (jump-table overrun), missing `0x00B69400` (tail-called function lost
-   to data seeds).
+0. **Current stop (host):** the front end reaches "Creación de cuenta"
+   (online account creation). Next: leave it for offline play with the
+   virtual pad, then the career menu and a race.
+   Fixed 2026-11-30 (evening): the UI zoom-in animation never progressed and
+   every element stayed at 2x. Cause: MSVC's register-ABI math helpers
+   (`__libm_sse2_*` take xmm0/xmm1, `_CI*` take the x87 stack) went through
+   the native bridge, which only moves stack arguments: `exp(x)` returned
+   `x` and `_CIpow` left its operands on the lifted x87 stack. They are now
+   answered on the lifted registers (pcrecomp native32 built-in shims).
+   Earlier the same day: empty `RLDatabase` (`rep movs`), excluded
+   `0x005CE690` (jump-table overrun), missing `0x00B69400`.
    Native-range bisection stays unusable: native ranges hang, and every
    hung test process stays stuck in kernel teardown (3 such processes,
    ~45 MB each, until the next reboot).
@@ -110,6 +121,6 @@ below claims gameplay.
 
 ## Next steps
 
-1. Find the mis-lifted UI animation/layout code and reach the menus.
+1. Leave account creation (offline), reach the career menu.
 2. Then a race (virtual pad script), then the Android build.
 3. Android: build the APK with the real lifted code and test on the Redmi.
