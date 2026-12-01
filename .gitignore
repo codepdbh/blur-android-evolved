@@ -13,6 +13,9 @@
 /build/
 /build-*/
 /recomp/gen/
+# Lifted DLL modules (d3dx9_42, msvcr90, binkw32): generated from the
+# player's proprietary DLLs, never committed.
+/recomp/gen_*/
 /artifacts/android/*.apk
 /artifacts/android/*.aab
 *.log
