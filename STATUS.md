@@ -11,7 +11,7 @@ below claims gameplay.
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
 | M3–M5 First frame, menus, race on host | **done (host)** | 2026-12-01, threaded build, driven only by the virtual pad: front end -> Barcelona Oval -> three full laps (lap 3/3, ~97 mph, power-ups, fans) -> results screen ("Terminado 20º", "60 fans obtenidos", "Evento fallado" - the pad only holds the throttle) -> car selection (Ford Focus RS / Camaro / Defender) -> the event restarts. 15 min without a crash; 16-36 frames/s in the race |
-| M6 Android build | in progress | 2026-12-01: APK with the real lifted code installed on the Redmi Note 8. Launcher (language choice, data check) works; the game process loads Blur.exe, runs the DllMain of the lifted msvcr90, d3dx9_42 and binkw32, enters the CRT entry, creates its window, worker threads and the D3D9 device (DXVK, Adreno 610, Vulkan 1.1, 1756x810), then faults in the lifted d3dx9_42 (ID3DXConstantTable name lookup reads through a corrupt CTAB offset). Needs the player's d3dx9_42.dll and msvcr90.dll in the blur folder |
+| M6 Android build | **title screen on the device** | 2026-12-01: on the Redmi Note 8 (Adreno 610, Vulkan 1.1) the lifted game boots, mounts its paks and renders the title screen (logo, car, city, "Press ENTER to continue") through DXVK at ~22 fps, with the launcher's touch overlay. Known: the power icon inside the title box is missing. Fixed on the way: drive-relative paths ("C:." from the CRT), overlapped/NO_BUFFERING pak reads, VirtualAlloc reserve-then-commit with 64 KB granularity, volume-texture LockBox, lifted d3dx9_42 constant-table handles (or/xor jge lifting bug), DirectSound 8, ~100 Win32 entries |
 | M7–M12 | not started | |
 
 ## Environment
@@ -140,5 +140,5 @@ below claims gameplay.
 ## Next steps
 
 1. Make the threaded build the default; check the game's own exit from the menu.
-2. Android: reproduce the lifted-d3dx9_42 CTAB fault on the Windows host (bind Blur's d3dx imports to the lifted module there), fix it, continue the device boot.
+2. Android: from the title screen into the menus and a race (touch / pad input), the missing title icon, the game language from the launcher.
 3. Android threading: per-thread registers + thread-safe HLE + ARM memory ordering.

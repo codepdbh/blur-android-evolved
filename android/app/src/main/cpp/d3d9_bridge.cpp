@@ -334,6 +334,12 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         if(method==18){*argumentCount=3;IDirect3DSurface9* surface=nullptr;HRESULT status=texture->GetSurfaceLevel(args[1],&surface);uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);auto view=compressionView(args[0]);view.level=args[1];objects.at(address).compressed=view;}write(args[2],address);return status;}
         if(method==19){*argumentCount=5;return lockTexture(args[0],args[1],args[2],static_cast<const RECT*>(pointer(args[3])),args[4]);}
         if(method==20){*argumentCount=2;copyLockBack(args[0],args[1]);HRESULT status=texture->UnlockRect(args[1]);releaseLock(args[0],args[1]);return status;}}
+    if(kind==14){auto texture=static_cast<IDirect3DVolumeTexture9*>(object);   // IDirect3DVolumeTexture9 17..21
+        if(method==17){*argumentCount=3;return texture->GetLevelDesc(args[1],static_cast<D3DVOLUME_DESC*>(pointer(args[2])));}
+        if(method==18){*argumentCount=3;IDirect3DVolume9* volume=nullptr;HRESULT status=texture->GetVolumeLevel(args[1],&volume);write(args[2],SUCCEEDED(status)?wrap(volume,Kind::Volume):0);return status;}
+        if(method==19){*argumentCount=5;return lockVolume(args[0],args[1],args[2],static_cast<const D3DBOX*>(pointer(args[3])),args[4]);}
+        if(method==20){*argumentCount=2;return unlockVolume(args[0],args[1],texture);}
+        if(method==21){*argumentCount=2;return texture->AddDirtyBox(static_cast<const D3DBOX*>(pointer(args[1])));}}
     if(kind==4){auto texture=static_cast<IDirect3DCubeTexture9*>(object);
         if(method==17){*argumentCount=3;auto desc=static_cast<D3DSURFACE_DESC*>(pointer(args[2]));HRESULT status=texture->GetLevelDesc(args[1],desc);if(SUCCEEDED(status))describeOriginal(args[0],desc);return status;}
         if(method==18){*argumentCount=4;IDirect3DSurface9* surface=nullptr;HRESULT status=texture->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(args[1]),args[2],&surface);uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);auto view=compressionView(args[0]);view.face=args[1];view.level=args[2];objects.at(address).compressed=view;}write(args[3],address);return status;}

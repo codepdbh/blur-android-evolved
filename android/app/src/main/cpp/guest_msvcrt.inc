@@ -176,16 +176,47 @@ void k32DisableThreadLibraryCalls(){ret(1,1);}
 // VirtualAlloc/VirtualFree on the process heap, page aligned (MEM_COMMIT|MEM_RESERVE
 // of fresh memory only; the d3dx9 pools never ask for a fixed address).
 std::map<uint32_t,uint32_t> virtualBlocks;  // aligned VA -> heap block
-void k32VirtualAlloc(){
-    uint32_t address=arg(0),bytes=arg(1);
-    if(address){lastError=87;ret(0,4);return;}
-    uint32_t block=heaps->alloc(msvcrtHeap(),8,bytes+0x1000);if(!block){lastError=8;ret(0,4);return;}
-    uint32_t aligned=(block+0xfffu)&~0xfffu;virtualBlocks[aligned]=block;ret(aligned,4);
+// VirtualAlloc regions: page-aligned base -> heap block and size. A region is
+// usable read/write memory from the moment it is reserved, so committing pages
+// inside it (the usual reserve-then-commit pattern of engine memory pools)
+// only has to confirm the range. That second call has a non-null address and
+// used to fail with ERROR_INVALID_PARAMETER, leaving pools empty.
+std::map<uint32_t,uint32_t> virtualSizes;
+static uint32_t virtualRegion(uint32_t address,uint32_t bytes){
+    auto it=virtualSizes.upper_bound(address);if(it==virtualSizes.begin())return 0;--it;
+    uint64_t end=uint64_t(it->first)+it->second;
+    return (address>=it->first&&uint64_t(address)+bytes<=end)?it->first:0;
 }
+// LPVOID VirtualAlloc(address, size, type, protect)
+void k32VirtualAlloc(){
+    uint32_t address=arg(0),bytes=arg(1),type=arg(2);
+    {static unsigned logged=0;if(++logged<=30)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","VirtualAlloc(%08x, %08x, type %08x, prot %08x) from %08x",address,bytes,type,arg(3),g_cur_func);}
+    if(!bytes){lastError=87;ret(0,4);return;}
+    if(address){
+        uint32_t page=address&~0xfffu,span=uint32_t(((uint64_t(address)+bytes+0xfffu)&~0xfffull)-page);
+        if((type&0x1000u)||(type&0x80000u)){                       // MEM_COMMIT / MEM_RESET inside a reservation
+            if(virtualRegion(page,span)){ret(page,4);return;}
+        }
+        static unsigned logged=0;if(++logged<=16)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","VirtualAlloc(%08x, %08x, type %08x) outside any reservation from %08x",address,bytes,type,g_cur_func);
+        lastError=487;ret(0,4);return;                             // ERROR_INVALID_ADDRESS
+    }
+    // Windows places every new region on the 64 KB allocation granularity, and
+    // pool allocators derive their bases from that (address & ~0xFFFF); a
+    // region that was only page aligned broke Blur's first pool at startup.
+    uint32_t size=(bytes+0xfffu)&~0xfffu;
+    uint32_t block=heaps->alloc(msvcrtHeap(),8,size+0x10000);
+    if(!block){NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","VirtualAlloc(0, %08x, type %08x) failed: no guest address space",bytes,type);lastError=8;ret(0,4);return;}
+    uint32_t aligned=(block+0xffffu)&~0xffffu;virtualBlocks[aligned]=block;virtualSizes[aligned]=size;
+    if(size>=0x1000000u)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","VirtualAlloc: %u MB region at %08x (type %08x)",size>>20,aligned,type);
+    ret(aligned,4);
+}
+// BOOL VirtualFree(address, size, type)
 void k32VirtualFree(){
-    auto found=virtualBlocks.find(arg(0));
+    uint32_t address=arg(0),type=arg(2);
+    if(type&0x4000u){if(virtualRegion(address&~0xfffu,arg(1)?arg(1):1)){ret(1,3);return;}lastError=487;ret(0,3);return;}  // MEM_DECOMMIT
+    auto found=virtualBlocks.find(address);
     if(found==virtualBlocks.end()){lastError=487;ret(0,3);return;}
-    if(arg(2)&0x8000){heaps->free(msvcrtHeap(),found->second);virtualBlocks.erase(found);}  // MEM_RELEASE
+    if(type&0x8000){heaps->free(msvcrtHeap(),found->second);virtualBlocks.erase(found);virtualSizes.erase(address);}  // MEM_RELEASE
     ret(1,3);
 }
 void k32GlobalMemoryStatus(){
