@@ -12,6 +12,13 @@ file(GLOB GENERATED CONFIGURE_DEPENDS "${GEN}/recomp_*.c")
 if(NOT GENERATED)
   message(FATAL_ERROR "Generate the Blur catalog and lift first (scripts/README in BUILD.md)")
 endif()
+# Every object depends on the runtime headers explicitly. Ninja's own header
+# tracking reads cl /showIncludes, and with a Spanish cl the "ó" of "Nota:
+# inclusión del archivo" comes out in the OEM code page (0xA2) while CMake
+# stored the prefix as 0xF3: no line matched, no header dependency was ever
+# recorded, and editing recomp_types.h rebuilt nothing.
+set(RUNTIME_HEADERS "${PCRECOMP}/runtime/recomp32/recomp_types.h" "${PCRECOMP}/runtime/recomp32/recomp_simd.h"
+    "${PCRECOMP}/runtime/native32/native32.h")
 set(INCLUDES "${CMAKE_SOURCE_DIR}/runtime/common" "${RT}/recomp32" "${RT}/native32" "${RT}/hybrid" "${NFS_CORE}/src/runtime" "${NFS_CORE}/src/platform" "${GEN}")
 set(DEFINITIONS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL RECOMP_NATIVE_RANGE _CRT_SECURE_NO_WARNINGS)
 # -DBLUR_THREADED=ON: guest threads run lifted code in parallel, each with its
@@ -33,6 +40,7 @@ foreach(name ${BLUR_CALLTRACE_GEN})
   list(APPEND GENERATED "${CMAKE_CURRENT_BINARY_DIR}/calltrace/${name}_traced.c")
 endforeach()
 add_library(blur_generated OBJECT ${GENERATED} runtime/common/blur_securom_vm.c)
+set_source_files_properties(${GENERATED} PROPERTIES OBJECT_DEPENDS "${RUNTIME_HEADERS}")
 target_include_directories(blur_generated PRIVATE ${INCLUDES})
 target_compile_definitions(blur_generated PRIVATE ${DEFINITIONS})
 target_compile_options(blur_generated PRIVATE /O1 /w /bigobj /GS- /fp:precise)
@@ -55,6 +63,9 @@ add_executable(Blur-Recompiled
   ${SHARED_SOURCES} "${RT}/native32/native32.c"
   "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
   $<TARGET_OBJECTS:blur_generated>)
+get_target_property(HOST_SOURCES Blur-Recompiled SOURCES)
+list(FILTER HOST_SOURCES INCLUDE REGEX "\.c$")
+set_source_files_properties(${HOST_SOURCES} PROPERTIES OBJECT_DEPENDS "${RUNTIME_HEADERS}")
 target_include_directories(Blur-Recompiled PRIVATE ${INCLUDES})
 target_compile_definitions(Blur-Recompiled PRIVATE ${DEFINITIONS})
 target_compile_options(Blur-Recompiled PRIVATE /O2 /W3 /Zi)
