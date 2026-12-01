@@ -216,7 +216,8 @@ int main(int argc, char **argv) {
     native32_init();
     nfs_install_crash_handler();
     nfs_d3d9_trace_init();
-    { extern void blur_shot_init(void); blur_shot_init(); }   /* BLUR_SHOT_DIR/FRAMES, off by default */
+    { extern void blur_shot_init(void); blur_shot_init(); }
+    { extern void blur_profile_init(void); blur_profile_init(); }   /* BLUR_PROFILE=<abs file>, off by default */
     /* image_loader commits the image into the reservation the launcher made */
     uint32_t span = native32_map(g_nfs_exe_path, NFS_GUEST_BASE);
     if (!span) { NFS_LOG(BOOT, "mapping Blur.exe at 0x%08X failed", NFS_GUEST_BASE); return 2; }
