@@ -67,6 +67,36 @@ HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* 
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
     return lockPixels(address,level,desc,lock,rect,flags,output);
 }
+// Volume textures (3D LUTs and the like): the guest gets a buffer with the
+// native row and slice pitches, copied back slice by slice at UnlockBox.
+struct VolumeLock {void* native;uint32_t guest,rowPitch,slicePitch,rowBytes,rows,depth,flags;};
+std::map<uint64_t,VolumeLock> volumeLocks;
+HRESULT lockVolume(uint32_t address,uint32_t level,uint32_t output,const D3DBOX* box,uint32_t flags){
+    if(!output||volumeLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
+    auto texture=nativeObject<IDirect3DVolumeTexture9>(address);D3DVOLUME_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
+    D3DLOCKED_BOX native{};status=texture->LockBox(level,&native,box,flags);if(FAILED(status))return status;
+    uint32_t width=box?box->Right-box->Left:desc.Width,height=box?box->Bottom-box->Top:desc.Height,depth=box?box->Back-box->Front:desc.Depth;
+    uint32_t rows=blockCompressed(desc.Format)?(height+3)/4:height,bytes=rowBytes(desc.Format,width);
+    if(native.RowPitch<=0||native.SlicePitch<=0||static_cast<uint32_t>(native.RowPitch)<bytes||!rows||!depth)throw std::runtime_error("Invalid D3D9 volume lock pitch");
+    uint64_t size=uint64_t(native.SlicePitch)*depth;if(size>0x7fffffff)throw std::runtime_error("D3D9 volume lock allocation too large");
+    uint32_t temporary=allocateGuest(uint32_t(size));
+    for(uint32_t z=0;z<depth;++z)for(uint32_t row=0;row<rows;++row){
+        size_t at=size_t(z)*native.SlicePitch+size_t(row)*native.RowPitch;
+        if(flags&D3DLOCK_DISCARD)std::memset(static_cast<uint8_t*>(pointer(temporary))+at,0,bytes);
+        else std::memcpy(static_cast<uint8_t*>(pointer(temporary))+at,static_cast<const uint8_t*>(native.pBits)+at,bytes);
+    }
+    volumeLocks.emplace(lockKey(address,level),VolumeLock{native.pBits,temporary,uint32_t(native.RowPitch),uint32_t(native.SlicePitch),bytes,rows,depth,flags});
+    write(output,uint32_t(native.RowPitch));write(output+4,uint32_t(native.SlicePitch));write(output+8,temporary);return D3D_OK;
+}
+HRESULT unlockVolume(uint32_t address,uint32_t level,IDirect3DVolumeTexture9* texture){
+    auto lock=volumeLocks.find(lockKey(address,level));if(lock==volumeLocks.end())return D3DERR_INVALIDCALL;
+    auto& data=lock->second;
+    if(!(data.flags&D3DLOCK_READONLY))for(uint32_t z=0;z<data.depth;++z)for(uint32_t row=0;row<data.rows;++row){
+        size_t at=size_t(z)*data.slicePitch+size_t(row)*data.rowPitch;
+        std::memcpy(static_cast<uint8_t*>(data.native)+at,static_cast<const uint8_t*>(pointer(data.guest))+at,data.rowBytes);
+    }
+    HRESULT status=texture->UnlockBox(level);freeGuest(data.guest);volumeLocks.erase(lock);return status;
+}
 HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     uint32_t subresource=face*32+level;if(!output||resourceLocks.count(lockKey(address,subresource)))return D3DERR_INVALIDCALL;
     auto texture=nativeObject<IDirect3DCubeTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;

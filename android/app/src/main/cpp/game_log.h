@@ -14,6 +14,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 namespace {
     FILE* openGameLog(std::string& path) {
@@ -21,8 +22,13 @@ namespace {
         if (FILE* input=std::fopen("/proc/self/cmdline","r")) { std::fread(command,1,sizeof command-1,input); std::fclose(input); }
         const char* game=std::strstr(command,":game");
         if (!game) return nullptr;  // only the game process (not the launcher or the GPU probe)
-        std::string directory="/data/data/"+std::string(command,size_t(game-command))+"/files";
-        mkdir(directory.c_str(),0700);
+        // The app's external files directory first: complete logs a developer can
+        // `adb pull` (logcat drops most lines of a busy game process). Internal
+        // storage if it cannot be created.
+        const std::string package(command,size_t(game-command));
+        std::string directory="/storage/emulated/0/Android/data/"+package;
+        mkdir(directory.c_str(),0770);directory+="/files";mkdir(directory.c_str(),0770);
+        if(access(directory.c_str(),W_OK)!=0){directory="/data/data/"+package+"/files";mkdir(directory.c_str(),0700);}
         path=directory+"/game.log";
         // Three sessions: players often start the game again once or twice after a
         // crash before sending the report, and the crashed session was gone.

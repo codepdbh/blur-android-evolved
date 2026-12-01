@@ -284,6 +284,28 @@ void currentDirectoryW(){
     ret(uint32_t(p.size()),2);
 }
 
+// ---- SignalObjectAndWait ----
+// Runs another HLE entry with its own stdcall frame built below the guest esp
+// (as the Winsock self-test's invoke does), so the existing event, mutex,
+// semaphore and wait code is reused as is. The wait may hand the machine to
+// other guest threads; esp is per-thread state and comes back with it.
+static uint32_t callHle(recomp_func_t function,std::initializer_list<uint32_t> args){
+    uint32_t saved=g_esp,frame=(saved-64)&~3u;
+    write32(frame,0);uint32_t i=0;for(auto value:args)write32(frame+4+4*i++,value);
+    g_esp=frame;function();uint32_t result=g_eax;g_esp=saved;return result;
+}
+// DWORD SignalObjectAndWait(signal, wait, milliseconds, alertable)
+void signalObjectAndWait(){
+    uint32_t toSignal=arg(0),toWait=arg(1),ms=arg(2);
+    uint32_t ok;
+    if(eventHandles.count(toSignal))ok=callHle(setEvent,{toSignal});
+    else if(mutexHandles.count(toSignal))ok=callHle(releaseMutex,{toSignal});
+    else if(semaphoreHandles.count(toSignal))ok=callHle(releaseSemaphore,{toSignal,1,0});
+    else{lastError=6;ret(0xffffffffu,4);return;}               // WAIT_FAILED: not a signalable handle
+    if(!ok){ret(0xffffffffu,4);return;}                          // e.g. a mutex this thread does not own
+    ret(callHle(waitThread,{toWait,ms}),4);
+}
+
 // ---- overlapped file I/O: every read completes inside ReadFile (guest_files.inc) ----
 // BOOL GetOverlappedResult(file, overlapped, transferred, wait)
 void getOverlappedResult(){
@@ -298,7 +320,7 @@ void getOverlappedResult(){
 void cancelIo(){ret(1,1);}   // nothing is ever pending
 
 const std::map<std::string,recomp_func_t> blurKernelFunctions={
-    {"GetOverlappedResult",getOverlappedResult},{"CancelIo",cancelIo},
+    {"GetOverlappedResult",getOverlappedResult},{"CancelIo",cancelIo},{"SignalObjectAndWait",signalObjectAndWait},
     {"SetCurrentDirectoryA",setCurrentDirectoryA},{"SetCurrentDirectoryW",setCurrentDirectoryW},{"GetCurrentDirectoryW",currentDirectoryW},
     {"GetEnvironmentVariableA",getEnvironmentVariableA},{"SetEnvironmentVariableA",setEnvironmentVariableA},
     {"SetEnvironmentVariableW",setEnvironmentVariableW},
