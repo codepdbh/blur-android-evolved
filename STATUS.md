@@ -10,7 +10,7 @@ below claims gameplay.
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
-| M3–M5 First frame, menus, race on host | **race reached (host)** | 2026-11-30: driven only by the virtual pad, the host goes through the whole front end (title, account screens skipped with "Omitir", single player, career, Proving Grounds, Barcelona Oval event screen) into a real race: Barcelona Oval, green Ford Focus RS on track with the field, Spanish HUD (Puesto 20/20, Vueltas 0/3, mirror, minimap), speed rising to 33 mph with RT held. ~1,700 draws/frame. Performance is the blocker: about 1.6 frames/s in the race |
+| M3–M5 First frame, menus, race on host | **race driven (host)** | 2026-12-01: driven only by the virtual pad, the host goes through the whole front end into Barcelona Oval and drives it: lap counter 1/3, 88 mph, power-up effects, Spanish HUD. Threaded build (`-DBLUR_THREADED=ON`): 16-36 frames/s in the race (1-1.6 with the single machine lock), menus ~120 frames/s |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -99,12 +99,21 @@ below claims gameplay.
 
 ## Open blockers / risks
 
-0. **Current stop (host):** a race runs, at ~1.6 frames/s (heartbeat: 8
-   frames per 5 s, ~1.8 M indirect and ~0.65 M native calls per 5 s).
-   Next: profile the lifted code and the native bridge, then a full lap.
-   Open question: some career strings showed in English once ("career",
-   "Proving Grounds") and the profile name read "Player1" on two screens;
-   the event screen and the race HUD are Spanish with "danie".
+0. **Current stop (host):** the race runs and a lap is completed in the
+   threaded build. Open items:
+   - exit path: at process exit a native thread (CRT atexit list) calls a
+     guest destructor (0x00E40F20) directly; atexit/_onexit pointers must
+     go through the callback trampoline.
+   - the single-machine build stays for diagnostics; the threaded build is
+     the one to use (2.5 h full build; Ninja does not see header changes
+     with the Spanish cl output, rebuild with --clean-first after editing
+     a runtime header).
+   - known lifter gaps from the differential run: imul CF/OF, bt ZF,
+     cmpxchg8b PF, x87 precision control.
+   Earlier the same night: one machine lock serialised all guest threads
+   (fair ticket lock, handed over at every import call); fixed by
+   non-releasing fast imports and then RECOMP_THREADED (per-thread
+   registers, atomic xchg/lock-prefixed ops).
    Fixed 2026-11-30 (night): byte-table switches (`cmp; ja; movzx idx, byte
    [src+bytes]; jmp [idx*4+table]`) were read past their table; 0x00B85A90
    got a 9th target in another section and was excluded as junk (crash after
@@ -128,6 +137,7 @@ below claims gameplay.
 
 ## Next steps
 
-1. Performance on the host (profile), finish a lap.
+1. Exit path (atexit), make the threaded build the default, longer race runs.
+2. Android: build the APK with the real lifted code (threaded runtime) and test on the Redmi.
 2. Then a race (virtual pad script), then the Android build.
 3. Android: build the APK with the real lifted code and test on the Redmi.
