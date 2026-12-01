@@ -1,0 +1,85 @@
+From cfaef2ae04344c911b81c514ca9870ea5930db47 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:37:23 -0400
+Subject: [PATCH] fist/fistp store the integer indefinite value when the result
+ does not fit
+
+Out of range and NaN stored a C cast of a double, which is undefined: x86
+happens to produce 0x80000000, ARM saturates and turns NaN into 0, so the
+same lifted code computed different integers on the device. fp_to_i16 /
+fp_to_i32 / fp_st0_to_i64 now return the most negative value of the width,
+as the FPU does. Regression cases added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_types.h | 18 +++++++++++++++++-
+ tools/lift/difftest.py          |  5 +++++
+ tools/lift/lift32.py            |  4 ++--
+ 3 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index a05482a..95c0480 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -1084,9 +1084,25 @@ static inline double fp_round_cw(double v, uint16_t cw) {
+ }
+ #define fp_to_int(v) fp_round_cw((v), _fpu_cw)
+ 
++/* fist/fistp of a value that does not fit the destination (or NaN) stores
++ * the "integer indefinite" value: the most negative integer of that width.
++ * A C cast is undefined there and differs by host: x86 happens to produce the
++ * same 0x80000000, ARM saturates and turns NaN into 0. */
++static inline int16_t fp_to_i16(double v) {
++    double r = fp_round_cw(v, g_fpu_cw);
++    return (r >= -32768.0 && r <= 32767.0) ? (int16_t)r : (int16_t)0x8000;
++}
++static inline int32_t fp_to_i32(double v) {
++    double r = fp_round_cw(v, g_fpu_cw);
++    return (r >= -2147483648.0 && r <= 2147483647.0) ? (int32_t)r : (int32_t)0x80000000u;
++}
++
+ /* fistp qword: the exact shadow while st0 is still the value fild loaded. */
+ static inline int64_t fp_st0_to_i64(double v0, int64_t shadow, uint16_t cw) {
+-    return (v0 == (double)shadow) ? shadow : (int64_t)fp_round_cw(v0, cw);
++    if (v0 == (double)shadow) return shadow;
++    double r = fp_round_cw(v0, cw);
++    return (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r
++                                                                       : (int64_t)0x8000000000000000ull;
+ }
+ 
+ /* The 80-bit extended format, for `fld/fstp xword`. The model's stack is
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index 648030c..a8aed57 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -240,6 +240,11 @@ CASES = [
+     Case('sar.r8-high', bytes.fromhex('c0fc07'), {'esp': STACK, 'eax': 0x00008100},       # sar ah, 7
+          undef=('OF', 'AF')),
+     Case('cwd.keeps-edx-high', bytes.fromhex('6699'), {'eax': 0x8000, 'edx': 0x40000000}),
++    # fist/fistp out of range or NaN store the integer indefinite value; a C
++    # cast is undefined there (ARM saturates and turns NaN into 0).
++    Case('fistp.m32-overflow', bytes.fromhex('dd06db1f'), mem={SCRATCH: struct.pack('<d', 1e10)}),
++    Case('fistp.m32-nan', bytes.fromhex('dd06db1f'), mem={SCRATCH: struct.pack('<Q', 0x7FF8000000000000)}),
++    Case('fistp.m16-overflow', bytes.fromhex('dd06df1f'), mem={SCRATCH: struct.pack('<d', 40000.0)}),
+     # Ordering conditions after or/xor (CF=OF=0, SF/ZF of the result). These
+     # paired with a subtracting CMP_* of (result, result) and were constant:
+     # `or edx, eax; jge` always jumped (d3dx9_42 handle decoding).
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 59100ff..e7d1ed0 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -1606,9 +1606,9 @@ class Lifter:
+                 addr = self._fmt_mem_addr(ops[0].mem)
+                 src = 'fp_pop()' if m == 'fistp' else '_st[0]'
+                 if ops[0].size == 2:
+-                    lines.append(f"MEM16({addr}) = (int16_t)fp_to_int({src}); {comment}")
++                    lines.append(f"MEM16({addr}) = (uint16_t)fp_to_i16({src}); {comment}")
+                 elif ops[0].size == 4:
+-                    lines.append(f"MEM32({addr}) = (uint32_t)(int32_t)fp_to_int({src}); {comment}")
++                    lines.append(f"MEM32({addr}) = (uint32_t)fp_to_i32({src}); {comment}")
+                 else:
+                     pop = ' (void)fp_pop();' if m == 'fistp' else ''
+                     lines.append(f"{{ int64_t _q = fp_st0_to_i64(_st[0], g_st_i64[0], _fpu_cw);{pop} "
+-- 
+2.54.0.windows.1
+
