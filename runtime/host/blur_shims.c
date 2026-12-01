@@ -192,6 +192,42 @@ static void shim__exit(void) {
     ExitProcess(ARG(0));
 }
 
+/* HRESULT D3DXGetShaderConstantTable(code, table): logged as size + FNV-1a
+ * hash of the bytecode (same format as the Android boot log), then the real
+ * d3dx9_42. Diagnostic for the lifted-d3dx fault on Android. */
+static uint32_t shader_tokens(const uint32_t *code) {
+    for (uint32_t i = 1; i < 65536;) {
+        uint32_t t = code[i];
+        if (t == 0x0000FFFFu) return i + 1;
+        if ((t & 0xFFFFu) == 0xFFFEu) { i += 1 + (t >> 16); continue; }
+        ++i;
+    }
+    return 0;
+}
+static void shim_D3DXGetShaderConstantTable(void) {
+    typedef long (__stdcall *fn_t)(const void *, void **);
+    static fn_t real;
+    static volatile LONG count;
+    if (!real) real = (fn_t)GetProcAddress(GetModuleHandleA("d3dx9_42.dll"), "D3DXGetShaderConstantTable");
+    const uint32_t *code = (const uint32_t *)(uintptr_t)ARG(0);
+    void **table = (void **)(uintptr_t)ARG(1);
+    uint32_t tokens = code ? shader_tokens(code) : 0, h = 2166136261u;
+    for (uint32_t i = 0; i < tokens * 4; i++) h = (h ^ ((const uint8_t *)code)[i]) * 16777619u;
+    long r = real ? real(code, table) : (long)0x80004005;
+    LONG n = InterlockedIncrement(&count);
+    const char *dump = getenv("BLUR_SHADER_DUMP");   /* absolute directory */
+    if (dump && n <= 8 && tokens) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\shader_%02ld_%08x.bin", dump, n, h);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(code, 4, tokens, f); fclose(f); }
+    }
+    if (n <= 40)
+        NFS_LOG(BOOT, "SHADER #%ld ver %08x tokens %u fnv %08x -> %08lx table %08x", n, code ? code[0] : 0, tokens, h,
+                (unsigned long)r, table ? (uint32_t)(uintptr_t)*table : 0);
+    RET(r, 2);
+}
+
 /* ---- single-instance mutex, optional test tag ----
  * Blur refuses to start (WinMain returns 0) while a mutex "BlurMutex"
  * exists. A test process that hangs in kernel teardown keeps it alive until
@@ -289,6 +325,7 @@ static void shim_XInputSetState(void) {
 native32_shim_t g_blur_shims[] = {
     { "XINPUT1_3.dll#2", shim_XInputGetState, 0 },
     { "XINPUT1_3.dll#3", shim_XInputSetState, 0 },
+    { "D3DXGetShaderConstantTable", shim_D3DXGetShaderConstantTable, 0 },
     { "CreateMutexA", shim_CreateMutexA, 0 },
     { "OpenMutexA", shim_OpenMutexA, 0 },
     { "exit", shim_exit, 0 },

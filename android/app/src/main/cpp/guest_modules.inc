@@ -145,12 +145,35 @@ bool freeGuestModule(uint32_t handle){
 
 // speed.exe's imports of lifted DLLs, recorded by bindImports: map each DLL
 // (DllMain runs here, on the prepared guest machine) and store the export VAs.
+// Diagnostic wrapper (BLUR_SHADER_TRACE in the boot log): the shader bytecode
+// Blur hands to D3DXGetShaderConstantTable, as size + FNV-1a hash, then the
+// lifted export. Compared against the Windows host's log of the same calls.
+uint32_t liftedGetShaderConstantTable=0;
+static uint32_t shaderTokens(uint32_t code){
+    for(uint32_t i=1;i<65536;){uint32_t t=read32(code+i*4);
+        if(t==0x0000ffffu)return i+1;
+        if((t&0xffff)==0xfffeu){i+=1+(t>>16);continue;}   // comment block
+        ++i;}
+    return 0;
+}
+void traceGetShaderConstantTable(){
+    uint32_t code=arg(0),table=arg(1);static unsigned count=0;
+    uint32_t tokens=code?shaderTokens(code):0;uint32_t h=2166136261u;
+    for(uint32_t i=0;i<tokens*4;++i)h=(h^*static_cast<uint8_t*>(ptr(code+i,1)))*16777619u;
+    uint32_t r=callGuest(liftedGetShaderConstantTable,{code,table});
+    if(++count<=40)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","SHADER #%u ver %08x tokens %u fnv %08x -> %08x table %08x",count,code?read32(code):0,tokens,h,r,table?read32(table):0);
+    ret(r,2);
+}
 void bindDeferredModuleImports(){
     for(size_t i=0;i<deferredModuleImports.size();++i){
         auto item=deferredModuleImports[i];   // loading may append to the list
         uint32_t handle=loadGuestModule(item.dll),va=0;
         if(!handle)throw GuestStop(item.dll+" is required: copy it into the blur folder (DirectX runtime, from Windows/SysWOW64)");
         if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name);
+        if(item.dll=="d3dx9_42.dll"&&item.name=="D3DXGetShaderConstantTable"){
+            liftedGetShaderConstantTable=va;va=importBase+uint32_t(imports.size())*16;
+            imports.push_back({"d3dx9_42.dll!D3DXGetShaderConstantTable (trace)",traceGetShaderConstantTable});
+        }
         write32(item.slot,va);
     }
     if(!deferredModuleImports.empty())NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Bound %zu imports to lifted DLLs",deferredModuleImports.size());
