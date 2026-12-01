@@ -436,7 +436,7 @@ void android_main(android_app* app) {
                 }
                 if (!host.guestAttempted) {
                     host.guestAttempted = true;
-                    host.guestWorker.start(std::string(kGameRoot) + "/speed.exe");
+                    host.guestWorker.start(std::string(kGameRoot) + "/Blur.exe");
                 }
             }
             auto status=host.guestWorker.status();

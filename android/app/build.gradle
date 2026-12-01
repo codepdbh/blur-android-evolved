@@ -11,7 +11,7 @@ android {
         versionName '0.1.0-alpha'
         // arm64-v8a only (Blur's guest needs the 4 GB guest address space).
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static' } }
+        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static', "-DNFS_GUEST_LTO=${project.findProperty('guestLto') ?: 'ON'}" } }
     }
     externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.31.6' } }
     // adrenotools opens its namespace hook libraries by path from nativeLibraryDir.
