@@ -2,6 +2,10 @@
 #include "host_performance.h"
 #include <initializer_list>
 #include <set>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <ifaddrs.h>
+#include <random>
 #include <condition_variable>
 #include <exception>
 #include "guest_runtime.h"
@@ -396,6 +400,9 @@ inline uint32_t callGuest(uint32_t va,const std::vector<uint32_t>& args,uint32_t
 #include "guest_threads.inc"
 #include "guest_files.inc"
 #include "guest_kernel.inc"
+#include "guest_kernel_blur.inc"
+#include "guest_advapi_blur.inc"
+#include "guest_user32_blur.inc"
 #include "guest_input.inc"
 #include "guest_audio.inc"
 #include "guest_network.inc"
@@ -478,6 +485,7 @@ void testGuestSoundCaps(){
     if(!ok)throw GuestStop("DirectSound PCM capabilities regression");
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","DirectSound caps passed: mono/stereo, 8/16-bit, continuous rates, software buffers and guest ABI");
 }
+void d3dperfSetOptions(){ret(0,1);}
 recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
     if((dll=="shfolder.dll"||dll=="shell32.dll")&&name=="SHGetFolderPathA")return shellFolderPath;
     if(dll=="dsound.dll"&&(name=="#1"||name=="DirectSoundCreate"))return directSoundCreate;
@@ -487,6 +495,8 @@ recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
     if(dll=="gdi32.dll"&&name=="DeleteObject")return deleteGdiObject;
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(dll=="d3d9.dll"&&name=="Direct3DCreate9")return direct3DCreate;
+    // void D3DPERF_SetOptions(DWORD): only tells PIX not to profile; no PIX here.
+    if(dll=="d3d9.dll"&&name=="D3DPERF_SetOptions")return d3dperfSetOptions;
 #endif
     if(dll=="advapi32.dll"&&name=="RegOpenKeyA")return regOpenKeyA;
     if(dll=="advapi32.dll"&&name=="RegOpenKeyExA")return regOpenKeyExA;
@@ -494,13 +504,16 @@ recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
     if(dll=="advapi32.dll"&&name=="RegCreateKeyA")return regOpenKeyA;  // same 3 arguments; the game key exists
     if(dll=="advapi32.dll"&&name=="RegQueryValueExA")return regQueryValueExA;
     if(dll=="advapi32.dll"&&name=="RegSetValueExA")return regSetValueExA;
+    if(dll=="advapi32.dll"){auto found=blurAdvapiFunctions.find(name);if(found!=blurAdvapiFunctions.end())return found->second;}
     if(dll=="ws2_32.dll"||dll=="wsock32.dll"){auto found=networkFunctions.find(name);if(found!=networkFunctions.end())return found->second;}
     if(dll=="msvcrt.dll"){auto found=msvcrtFunctions.find(name);if(found!=msvcrtFunctions.end())return found->second;}
     if(dll=="netapi32.dll"&&name=="Netbios")return netbios;
+    if(dll=="iphlpapi.dll"&&name=="GetAdaptersInfo")return getAdaptersInfo;
     if(dll=="tapi32.dll"&&name=="lineInitialize")return lineInitialize;
     if(dll=="tapi32.dll"&&name=="lineShutdown")return lineShutdown;
     if(dll=="user32.dll") {auto found=windowFunctions.find(name);if(found!=windowFunctions.end())return found->second;
-        auto extra=windowModuleFunctions.find(name);if(extra!=windowModuleFunctions.end())return extra->second;}
+        auto extra=windowModuleFunctions.find(name);if(extra!=windowModuleFunctions.end())return extra->second;
+        auto blur=blurUser32Functions.find(name);if(blur!=blurUser32Functions.end())return blur->second;}
     if(dll=="winmm.dll") {auto found=timerFunctions.find(name);if(found!=timerFunctions.end())return found->second;}
     if (dll == "kernel32.dll") {
         auto resource=resourceFunctions.find(name);if(resource!=resourceFunctions.end())return resource->second;
@@ -516,6 +529,7 @@ recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
         if (name=="HeapSize") return heapSize;
         if (name=="HeapDestroy") return heapDestroy;
         if (name=="GetProcessHeap") return getProcessHeap;
+        auto blur=blurKernelFunctions.find(name); if(blur!=blurKernelFunctions.end()) return blur->second;
     }
     return unsupported;
 }
@@ -606,7 +620,11 @@ void bindImports(uint32_t base, uint32_t size, uint32_t directoryRva, uint32_t d
             if (imports.size()>=4096) throw GuestStop("Too many PE imports");
             if(dll=="msvcrt.dll")if(uint32_t cell=msvcrtData(name)){write32(base+uint32_t(iatRva),cell);continue;}  // data export
             uint32_t va=importBase+uint32_t(imports.size())*16;
-            imports.push_back({dll+"!"+name,resolveFunction(dll,name)});
+            recomp_func_t fn=resolveFunction(dll,name);
+            // Every import without an HLE body, once, at bind time: the full
+            // list in one run instead of one stop per first call.
+            if(fn==unsupported)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","HLE missing at bind: %s!%s",dll.c_str(),name.c_str());
+            imports.push_back({dll+"!"+name,fn});
             write32(base+uint32_t(iatRva),va);
         }
     }

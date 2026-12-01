@@ -34,6 +34,7 @@ GuestModule* findGuestModule(const std::string& name){
     return nullptr;
 }
 bool isGuestModule(uint32_t handle){return findGuestModule(handle)!=nullptr;}
+const char* guestModuleName(uint32_t handle){auto* m=findGuestModule(handle);return m?m->spec->name:nullptr;}
 uint32_t guestModuleHandle(const std::string& name){auto* module=findGuestModule(name);return module?module->spec->base:0;}
 bool guestModuleExport(uint32_t handle,const std::string& name,uint32_t& va){
     auto* module=findGuestModule(handle);if(!module)return false;
@@ -95,7 +96,20 @@ uint32_t loadGuestModule(const std::string& name){
     auto relocations=opt.DataDirectory[PE_DIR_BASERELOC];
     if(!relocations.Size)throw GuestStop(name+": no base relocations to move it to "+hex(base));
     applyRelocations(base,size,relocations.VirtualAddress,relocations.Size,int64_t(base)-int64_t(opt.ImageBase));
+    size_t deferredBefore=deferredModuleImports.size();
     bindImports(base,size,opt.DataDirectory[PE_DIR_IMPORT].VirtualAddress,opt.DataDirectory[PE_DIR_IMPORT].Size);
+    // This module's own imports of other lifted DLLs (d3dx9_42 -> msvcr90):
+    // those DLLs load and bind first, so DllMain never calls an empty slot
+    // (d3dx9_42's CRT startup called a null malloc). The entries are taken
+    // out of the shared list, which the caller may be walking.
+    std::vector<DeferredModuleImport> own(deferredModuleImports.begin()+deferredBefore,deferredModuleImports.end());
+    deferredModuleImports.resize(deferredBefore);
+    for(auto& item:own){
+        uint32_t handle=loadGuestModule(item.dll),va=0;
+        if(!handle)throw GuestStop(name+" needs "+item.dll+": copy it into the blur folder");
+        if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name+" (imported by "+name+")");
+        write32(item.slot,va);
+    }
     GuestModule module{spec,entry,1,{}};
     auto exports=opt.DataDirectory[0];
     if(exports.Size){
@@ -132,7 +146,8 @@ bool freeGuestModule(uint32_t handle){
 // speed.exe's imports of lifted DLLs, recorded by bindImports: map each DLL
 // (DllMain runs here, on the prepared guest machine) and store the export VAs.
 void bindDeferredModuleImports(){
-    for(auto& item:deferredModuleImports){
+    for(size_t i=0;i<deferredModuleImports.size();++i){
+        auto item=deferredModuleImports[i];   // loading may append to the list
         uint32_t handle=loadGuestModule(item.dll),va=0;
         if(!handle)throw GuestStop(item.dll+" is required: copy it into the blur folder (DirectX runtime, from Windows/SysWOW64)");
         if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name);

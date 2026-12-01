@@ -9,17 +9,19 @@
 constexpr const char* kGameRoot = "/storage/emulated/0/blur";
 inline void checkGameData() {
     const std::string root(kGameRoot);
-    FILE* exe = std::fopen((root + "/speed.exe").c_str(), "rb");
+    FILE* exe = std::fopen((root + "/Blur.exe").c_str(), "rb");
     if (!exe) throw std::runtime_error("Cannot read Internal storage/blur/Blur.exe; check files and storage permission");
     unsigned char magic[2]{};
     const size_t read = std::fread(magic, 1, 2, exe);
     std::fclose(exe);
     struct stat info{};
+    // The PC Blur.exe the lifted code was generated from (28,898,304 bytes);
+    // the loader checks its PE layout in detail (guest_runtime.cpp).
     if (read != 2 || magic[0] != 'M' || magic[1] != 'Z' ||
-        stat((root + "/speed.exe").c_str(), &info) || info.st_size != 6029312)  // speed.exe, SHA-256 80774c2e...253c
-        throw std::runtime_error("speed.exe does not match the expected Most Wanted image size/header");
-    // Most Wanted's data folders (the shared storage is case-insensitive).
-    for (const char* name : {"CARS", "FRONTEND", "GLOBAL", "LANGUAGES", "MOVIES", "NIS", "SOUND", "TRACKS"}) {
+        stat((root + "/Blur.exe").c_str(), &info) || info.st_size != 28898304)
+        throw std::runtime_error("Blur.exe does not match the expected PC executable (size/header)");
+    // Blur's data folders: the .pak archives live under cache/ and levels/.
+    for (const char* name : {"UI", "cache", "levels"}) {
         const auto path = root + "/" + name;
         DIR* dir = opendir(path.c_str());
         if (!dir) throw std::runtime_error("Cannot read game directory: " + path);

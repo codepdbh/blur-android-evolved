@@ -573,11 +573,55 @@ void netbios(){
     }
     block[1]=status;block[49]=status;ret(status,1);
 }
+// DWORD GetAdaptersInfo(IP_ADAPTER_INFO* info, ULONG* length): one Ethernet
+// adapter with the same stable locally-administered MAC as Netbios, and the
+// device's first non-loopback IPv4 address (127.0.0.1 without a network).
+void getAdaptersInfo(){
+    uint32_t info=arg(0),plen=arg(1);
+    if(!plen){ret(87,2);return;}                                   // ERROR_INVALID_PARAMETER
+    if(read32(plen)<640||!info){write32(plen,640);ret(111,2);return;}   // ERROR_BUFFER_OVERFLOW
+    std::string ip="127.0.0.1",mask="255.0.0.0";
+    ifaddrs* list=nullptr;
+    if(!getifaddrs(&list)){
+        for(auto* a=list;a;a=a->ifa_next){
+            if(!a->ifa_addr||a->ifa_addr->sa_family!=AF_INET||(a->ifa_flags&IFF_LOOPBACK))continue;
+            char text[16];inet_ntop(AF_INET,&reinterpret_cast<sockaddr_in*>(a->ifa_addr)->sin_addr,text,sizeof text);ip=text;
+            if(a->ifa_netmask){inet_ntop(AF_INET,&reinterpret_cast<sockaddr_in*>(a->ifa_netmask)->sin_addr,text,sizeof text);mask=text;}
+            break;
+        }
+        freeifaddrs(list);
+    }
+    std::memset(ptr(info,640),0,640);
+    auto put=[&](uint32_t offset,const std::string& text,uint32_t cap){std::size_t n=std::min<std::size_t>(text.size(),cap-1);std::memcpy(ptr(info+offset,n),text.data(),n);};
+    write32(info+4,1);                                             // ComboIndex
+    put(8,"{B1A7E5C0-0A1D-4E0F-8A1D-000000000001}",260);           // AdapterName
+    put(268,"Android network adapter",132);                        // Description
+    write32(info+400,6);std::memcpy(ptr(info+404,6),guestNetworkMac.data(),6);   // AddressLength, Address
+    write32(info+412,1);write32(info+416,6);                       // Index, MIB_IF_TYPE_ETHERNET
+    put(432,ip,16);put(448,mask,16);                               // IpAddressList.IpAddress / IpMask
+    put(472,"0.0.0.0",16);put(488,"0.0.0.0",16);                   // GatewayList
+    write32(plen,640);ret(0,2);
+}
 // TAPI: no modems on Android. lineInitialize fails, so modem play is never offered.
 void lineInitialize(){NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","TAPI: lineInitialize -> LINEERR_NODRIVER");ret(0x80000043u,5);}
 void lineShutdown(){ret(0x80000034u,1);}  // LINEERR_INVALAPPHANDLE: nothing was initialized
 #include "guest_network_overlapped.inc"
+// unsigned long inet_addr(const char* cp): dotted IPv4 to network order;
+// INADDR_NONE (0xFFFFFFFF) for anything that is not a.b.c.d.
+void inetAddr(){
+    auto text=guestString(arg(0));unsigned a,b,c,d;char tail;
+    if(std::sscanf(text.c_str(),"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)!=4||a>255||b>255||c>255||d>255){ret(0xffffffffu,1);return;}
+    ret(a|(b<<8)|(c<<16)|(d<<24),1);   // network byte order as it sits in memory
+}
+// char* inet_ntoa(struct in_addr in): a per-thread buffer, as Winsock's.
+thread_local uint32_t inetNtoaBuffer=0;
+void inetNtoa(){
+    uint32_t v=arg(0);if(!inetNtoaBuffer)inetNtoaBuffer=allocate(16);
+    char text[16];std::snprintf(text,sizeof text,"%u.%u.%u.%u",v&0xff,(v>>8)&0xff,(v>>16)&0xff,v>>24);
+    std::memcpy(ptr(inetNtoaBuffer,std::strlen(text)+1),text,std::strlen(text)+1);ret(inetNtoaBuffer,1);
+}
 const std::map<std::string,recomp_func_t> networkFunctions={
+    {"#11",inetAddr},{"inet_addr",inetAddr},{"#12",inetNtoa},{"inet_ntoa",inetNtoa},
     {"WSACreateEvent",wsaCreateEvent},{"WSACloseEvent",wsaCloseEvent},{"WSAResetEvent",wsaResetEvent},{"WSASetEvent",wsaSetEvent},
     {"WSAWaitForMultipleEvents",wsaWaitForMultipleEvents},{"WSARecv",wsaRecv},{"WSARecvFrom",wsaRecvFrom},{"WSAGetOverlappedResult",wsaGetOverlappedResult},
     {"#1",socketAccept},{"#2",socketBind},{"#3",socketClose},{"#4",socketConnect},{"#5",socketPeerName},{"#6",socketLocalName},
