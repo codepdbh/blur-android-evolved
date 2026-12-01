@@ -10,7 +10,7 @@ below claims gameplay.
 | M0 Audit | done | `docs/BLUR_BINARY_REPORT.md`, `docs/SOURCE_PROVENANCE.md`, `docs/LICENSE_AUDIT.md`, `docs/NFS_REUSE_AUDIT.md` |
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
-| M3–M5 First frame, menus, race on host | in progress | the host plays the intro movies (Bink), renders the title screen (car, logo, "Pulsa INTRO") and, driven by the virtual pad, the account-creation screen of the front end over the live 3D city background (435 draws/frame), with a correct layout; it reads and writes its save (`%APPDATA%\Bizarre Creations\Blur\savelursave`). No race yet |
+| M3–M5 First frame, menus, race on host | in progress | driven by the virtual pad the host goes through intro movies, title, online-account screens (skipped with "Omitir"), the in-engine driving cutscene, "Un jugador", the single-player carousel, career, and the "Proving Grounds" event list (Barcelona Oval - Race selected); save read/written. No race started yet |
 | M6 Android build | in progress | `libblur_android.so` compiles and links for arm64 (DXVK + Win32 HLE + lifted d3dx9_42 / msvcr90 / binkw32) with a placeholder for Blur.exe; Java launcher compiles |
 | M7–M12 | not started | |
 
@@ -99,9 +99,14 @@ below claims gameplay.
 
 ## Open blockers / risks
 
-0. **Current stop (host):** the front end reaches "Creación de cuenta"
-   (online account creation). Next: leave it for offline play with the
-   virtual pad, then the career menu and a race.
+0. **Current stop (host):** the career event list (Proving Grounds,
+   Barcelona Oval). Next: start the race. Open question: some career strings
+   show in English ("career", "Proving Grounds") and the profile name changes
+   from "danie" to "Player1" between two menu screens.
+   Fixed 2026-11-30 (night): byte-table switches (`cmp; ja; movzx idx, byte
+   [src+bytes]; jmp [idx*4+table]`) were read past their table; 0x00B85A90
+   got a 9th target in another section and was excluded as junk (crash after
+   "Omitir"). Catalog rebuilt: 102,551 functions, 6 exclusions released.
    Fixed 2026-11-30 (evening): the UI zoom-in animation never progressed and
    every element stayed at 2x. Cause: MSVC's register-ABI math helpers
    (`__libm_sse2_*` take xmm0/xmm1, `_CI*` take the x87 stack) went through
