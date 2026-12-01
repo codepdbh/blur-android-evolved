@@ -139,5 +139,3 @@ below claims gameplay.
 
 1. Exit path (atexit), make the threaded build the default, longer race runs.
 2. Android: build the APK with the real lifted code (threaded runtime) and test on the Redmi.
-2. Then a race (virtual pad script), then the Android build.
-3. Android: build the APK with the real lifted code and test on the Redmi.
