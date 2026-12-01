@@ -150,7 +150,7 @@ void moduleFileName() {
 void fixedDirectory(const char* path){const std::string p(path);uint32_t out=arg(0),cap=arg(1);if(cap<=p.size())ret(static_cast<uint32_t>(p.size()+1),2);else{std::memcpy(ptr(out,p.size()+1),p.c_str(),p.size()+1);ret(static_cast<uint32_t>(p.size()),2);}}
 void windowsDirectory(){fixedDirectory("C:\\Windows");}
 void systemDirectory(){fixedDirectory("C:\\Windows\\System32");}
-std::string guestCurrentDirectory="C:\\blur";   // SetCurrentDirectoryA/W (guest_kernel_blur.inc)
+std::string& guestCurrentDirectory=guestWorkingDirectory;   // one current directory: the file layer's (guest_files.inc)
 void currentDirectory() {const std::string path=guestCurrentDirectory; uint32_t cap=arg(0),out=arg(1);if(cap<=path.size())ret(static_cast<uint32_t>(path.size()+1),2);else{std::memcpy(ptr(out,path.size()+1),path.c_str(),path.size()+1);ret(static_cast<uint32_t>(path.size()),2);}}
 void stdHandle() {uint32_t n=arg(0);ret(n>=0xfffffff4u&&n<=0xfffffff6u?0xf0000200u+(0xfffffff6u-n)*4:UINT32_MAX,1);}
 void consoleMode() {lastError=6;ret(0,2);}
@@ -529,7 +529,7 @@ const std::map<std::string,recomp_func_t> windowFunctions={
     {"SetForegroundWindow",setForegroundWindow},
     {"BeginPaint",beginPaint},{"EndPaint",endPaint},
     {"AdjustWindowRect",adjustWindowRect},{"ShowWindow",showWindow},{"SetWindowPos",setWindowPos},{"UpdateWindow",updateWindow},
-    {"RegisterClassExA",registerClassEx},{"CreateWindowExA",createWindowEx},{"DefWindowProcA",defaultWindowProc},
+    {"RegisterClassExA",registerClassEx},{"RegisterClassA",registerClassA},{"CreateWindowExA",createWindowEx},{"DefWindowProcA",defaultWindowProc},
     {"GetWindowLongA",getWindowLong},{"SetWindowLongA",setWindowLong},
     {"LoadIconA",loadIcon},{"LoadCursorA",loadCursor},
     {"GetDesktopWindow",desktopHandle},{"DestroyWindow",destroyWindow},{"GetWindowRect",windowRect},

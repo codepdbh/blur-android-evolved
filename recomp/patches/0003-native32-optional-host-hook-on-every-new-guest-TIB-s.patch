@@ -1,8 +1,8 @@
 From b6a0211caa17c7462103ae33f83d548f20dfa526 Mon Sep 17 00:00:00 2001
-From: codepdbh <noreply@localhost>
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 03:38:09 -0400
-Subject: [PATCH] native32: optional host hook on every new guest TIB (static
- TLS)
+Subject: [PATCH 17/26] native32: optional host hook on every new guest TIB
+ (static TLS)
 
 ---
  runtime/native32/native32.c | 4 ++++

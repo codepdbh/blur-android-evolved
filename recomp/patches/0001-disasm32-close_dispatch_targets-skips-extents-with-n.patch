@@ -1,7 +1,7 @@
 From 91c103c9b42a306d62d991a07fd8c867673e9b82 Mon Sep 17 00:00:00 2001
 From: codepdbh <251194930+codepdbh@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 23:16:24 -0400
-Subject: [PATCH 1/2] disasm32: close_dispatch_targets skips extents with no
+Subject: [PATCH 15/26] disasm32: close_dispatch_targets skips extents with no
  file bytes (multi-section code ranges)
 
 ---

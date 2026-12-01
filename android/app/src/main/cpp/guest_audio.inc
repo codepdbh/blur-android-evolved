@@ -124,6 +124,16 @@ void directSoundCreate(){
     if(!startSoundStream()){ret(0x88780078,3);return;}
     write32(arg(1),createSoundObject(1));ret(0,3);
 }
+// HRESULT DirectSoundEnumerateA(LPDSENUMCALLBACKA callback, LPVOID context):
+// the one playback device, announced as Windows announces the default one.
+void directSoundEnumerateA(){
+    uint32_t callback=arg(0),context=arg(1);
+    if(!callback){ret(0x80070057,2);return;}
+    uint32_t description=ansiString("Primary Sound Driver"),module=ansiString("");
+    callGuest(callback,{0,description,module,context});
+    heaps->free(GuestHeaps::process,description);heaps->free(GuestHeaps::process,module);
+    ret(0,2);
+}
 void soundDispatch(){
     uint32_t kind=(soundToken-soundMethodBase)/0x1000,method=((soundToken-soundMethodBase)%0x1000)/16,self=arg(0);
     auto found=soundObjects.find(self);if(found==soundObjects.end()||found->second.kind!=kind)throw GuestStop("Invalid DirectSound object");
@@ -134,7 +144,8 @@ void soundDispatch(){
         const std::array<uint8_t,16> dsGuid={0x83,0xfa,0x9a,0x27,0x81,0x49,0xce,0x11,0xa5,0x21,0,0x20,0xaf,0x0b,0xe5,0x60};
         const std::array<uint8_t,16> bufferGuid={0x85,0xfa,0x9a,0x27,0x81,0x49,0xce,0x11,0xa5,0x21,0,0x20,0xaf,0x0b,0xe5,0x60};
         const std::array<uint8_t,16> unknown={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
-        if(!inputGuidEquals(arg(1),kind==1?dsGuid:bufferGuid)&&!inputGuidEquals(arg(1),unknown)){ret(0x80004002,3);return;}
+        const std::array<uint8_t,16> ds8Guid={0x93,0x7e,0x0a,0xc5,0x95,0xf3,0x34,0x48,0x9e,0xf6,0x7f,0xa9,0x9d,0xe5,0x09,0x66};  // IID_IDirectSound8
+        if(!inputGuidEquals(arg(1),kind==1?dsGuid:bufferGuid)&&!inputGuidEquals(arg(1),unknown)&&!(kind==1&&inputGuidEquals(arg(1),ds8Guid))){ret(0x80004002,3);return;}
         ++object.references;write32(arg(2),self);ret(0,3);return;
     }
     if(method==1){ret(++object.references,1);return;}
@@ -157,6 +168,10 @@ void soundDispatch(){
             write32(out+4,0xf1f);write32(out+8,100);write32(out+12,200000);write32(out+16,1);ret(0,2);return;}
         case 6:if(!windows.count(arg(1))||arg(2)<1||arg(2)>3){ret(0x80070057,3);return;}ret(0,3);return;
         case 8:if(!arg(1)){ret(0x80004003,2);return;}write32(arg(1),4);ret(0,2);return; // Stereo speaker configuration.
+        case 7:ret(0,1);return;                                    // Compact
+        case 9:ret(0,2);return;                                    // SetSpeakerConfig: the device mixes to stereo
+        case 10:ret(0,2);return;                                   // Initialize(guid): already initialized
+        case 11:if(!arg(1)){ret(0x80070057,2);return;}write32(arg(1),0);ret(0,2);return;  // VerifyCertification: DS_CERTIFIED
         default:throw GuestStop("DirectSound interface method pending: "+std::to_string(method));
     }}
     auto voice=object.voice;if(!voice)throw GuestStop("DirectSound buffer missing PCM voice");

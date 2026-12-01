@@ -1,0 +1,36 @@
+From 52d2cf8d5aaa688054152a953fd3db9400777490 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:32:35 -0400
+Subject: [PATCH 20/26] native32: shims for imports by ordinal
+ ('<dll>#<ordinal>')
+
+Blur imports XInputGetState/XInputSetState from xinput1_3 by ordinal (#2,
+#3); a shim named 'XINPUT1_3.dll#2' now binds to such an import.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index f3087e7..f595270 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -469,6 +469,14 @@ int native32_bind(uint32_t base, native32_shim_t* shims, int nshims) {
+                     va = shims[i].va;
+                     shimmed++;
+                 }
++            /* An import by ordinal matches a shim named "<dll>#<ordinal>"
++             * (case-insensitive dll), e.g. "XINPUT1_3.dll#2" for XInputGetState. */
++            if (!guest && by_ord) {
++                char key[96];
++                snprintf(key, sizeof key, "%s#%u", dll, (unsigned)(uintptr_t)nm);
++                for (int i = 0; i < nshims && !va; i++)
++                    if (!_stricmp(shims[i].name, key)) { va = shims[i].va; shimmed++; }
++            }
+             if (!va) {
+                 va = guest ? native32_export(guest, nm)
+                    : h ? (uint32_t)(uintptr_t)GetProcAddress(h, nm) : 0;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,113 @@
+From 37f5ee7c2c2c5d23aa434dc4ebce91ed51d52dd5 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:12:25 -0400
+Subject: [PATCH 23/26] disasm32: bound byte-table switches (cmp; ja; movzx
+ idx, byte [src+bytes]; jmp)
+
+A sparse MSVC switch maps the case value through a byte table first; its
+range check sits in front of the movzx, not the jmp, so no bound was found
+and the dword table was read past its end. The dword table has
+max(bytes[0..N]) + 1 entries.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/disasm/disasm32.py | 67 +++++++++++++++++++++++++++-------------
+ 1 file changed, 46 insertions(+), 21 deletions(-)
+
+diff --git a/tools/disasm/disasm32.py b/tools/disasm/disasm32.py
+index 6f68dbf..852b883 100644
+--- a/tools/disasm/disasm32.py
++++ b/tools/disasm/disasm32.py
+@@ -183,43 +183,68 @@ class Function:
+ _REG32 = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
+ 
+ 
+-def switch_bound(read, jmp_va, index):
+-    """Entry count of the switch whose `jmp [index*4 + table]` is at jmp_va,
+-    from the range check MSVC puts directly in front of it:
+-
+-        cmp index, N  /  ja default  /  jmp [index*4 + table]
+-
+-    The table then has exactly N + 1 entries. None when that pattern is not
+-    there (the caller falls back to reading until entries stop being code).
+-    Without the bound the reader walked past the table: Blur's 0x005CE690
+-    has 23 entries, the slot after them is not code, the one after that
+-    happens to be (0x00C4818B, mid-instruction in another function), and
+-    the bytes decoded from there made the whole function look like junk.
+-    """
+-    if jmp_va is None or index not in _REG32:
+-        return None
+-    r = _REG32.index(index)
++def _range_check(read, at, r):
++    """N + 1 when `cmp r, N; ja default` ends exactly at `at`, else None."""
+     for ja_len in (2, 6):                       # ja rel8 / ja rel32
+-        ja = read(jmp_va - ja_len, ja_len)
++        ja = read(at - ja_len, ja_len)
+         if not ja or len(ja) < ja_len:
+             continue
+         if (ja_len == 2 and ja[0] != 0x77) or (ja_len == 6 and (ja[0], ja[1]) != (0x0F, 0x87)):
+             continue
+-        at = jmp_va - ja_len
+-        c3 = read(at - 3, 3)                    # cmp r32, imm8
++        c = at - ja_len
++        c3 = read(c - 3, 3)                     # cmp r32, imm8
+         if c3 and len(c3) == 3 and c3[0] == 0x83 and c3[1] == 0xF8 + r:
+             return c3[2] + 1 if c3[2] < 0x80 else None
+-        c6 = read(at - 6, 6)                    # cmp r32, imm32
++        c6 = read(c - 6, 6)                     # cmp r32, imm32
+         if c6 and len(c6) == 6 and c6[0] == 0x81 and c6[1] == 0xF8 + r:
+             n = int.from_bytes(c6[2:], 'little')
+             return n + 1 if n < 4096 else None
+-        c5 = read(at - 5, 5)                    # cmp eax, imm32
++        c5 = read(c - 5, 5)                     # cmp eax, imm32
+         if r == 0 and c5 and len(c5) == 5 and c5[0] == 0x3D:
+             n = int.from_bytes(c5[1:], 'little')
+             return n + 1 if n < 4096 else None
+     return None
+ 
+ 
++def switch_bound(read, jmp_va, index):
++    """Entry count of the switch whose `jmp [index*4 + table]` is at jmp_va,
++    from the range check MSVC puts in front of it:
++
++        cmp index, N  /  ja default  /  jmp [index*4 + table]
++
++    The table then has exactly N + 1 entries. A sparse switch goes through a
++    byte table first:
++
++        cmp src, N  /  ja default  /  movzx index, byte [src + bytes]  /  jmp
++
++    and then the dword table has max(bytes[0..N]) + 1 entries. None when
++    neither pattern is there (the caller falls back to reading until entries
++    stop being code). Without the bound the reader walked past the table:
++    Blur's 0x005CE690 has 23 entries, the slot after them is not code, the one
++    after that happens to be (0x00C4818B, mid-instruction in another
++    function), and the bytes decoded from there made the whole function look
++    like junk. 0x00B85A90 (byte-table switch, 8 entries) got a ninth target
++    in another section the same way.
++    """
++    if jmp_va is None or index not in _REG32:
++        return None
++    r = _REG32.index(index)
++    n = _range_check(read, jmp_va, r)
++    if n is not None:
++        return n
++    mz = read(jmp_va - 7, 7)                    # movzx index, byte ptr [src + disp32]
++    if mz and len(mz) == 7 and mz[0] == 0x0F and mz[1] == 0xB6:
++        modrm = mz[2]
++        if modrm >> 6 == 2 and (modrm >> 3) & 7 == r and modrm & 7 != 4:
++            src = modrm & 7
++            nb = _range_check(read, jmp_va - 7, src)
++            if nb is not None:
++                table = read(int.from_bytes(mz[3:], 'little'), nb)
++                if table and len(table) == nb:
++                    return max(table) + 1
++    return None
++
++
+ def table_entries(read, table, is_code, limit=256, jmp_va=None, index=None):
+     """The code addresses in a jump table at `table`, read with read(va, n).
+ 
+-- 
+2.54.0.windows.1
+

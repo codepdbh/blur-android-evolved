@@ -11,6 +11,16 @@ void registerClassEx(){
     GuestWindowClass record{nextClassAtom++,procedure,read32(value+20),read32(value+4),read32(value+16),name};
     uint32_t atom=record.atom;windowClasses.emplace(name,std::move(record));ret(atom,1);
 }
+// ATOM RegisterClassA(const WNDCLASSA*): the same class record from the
+// 40-byte layout without cbSize (style, proc, cls/wnd extra, instance, ...).
+void registerClassA(){
+    uint32_t value=arg(0);if(!value){lastError=87;ret(0,1);return;}
+    auto name=guestString(read32(value+36));uint32_t procedure=read32(value+4);
+    if(name.empty()||!recomp_lookup(procedure)){lastError=87;ret(0,1);return;}
+    if(windowClasses.count(name)){lastError=1410;ret(0,1);return;}
+    GuestWindowClass record{nextClassAtom++,procedure,read32(value+16),read32(value+0),read32(value+12),name};
+    uint32_t atom=record.atom;windowClasses.emplace(name,std::move(record));ret(atom,1);
+}
 uint32_t windowMessage(uint32_t handle,uint32_t message,uint32_t wparam,uint32_t lparam){
     auto window=windows.find(handle);if(window==windows.end())return 0;
     return callGuest(window->second.procedure,{handle,message,wparam,lparam});

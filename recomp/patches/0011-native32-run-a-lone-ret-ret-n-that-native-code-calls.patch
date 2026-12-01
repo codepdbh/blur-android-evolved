@@ -1,0 +1,42 @@
+From cd99c6a6bb5688dd5e6f0c40058b0f30d834ed86 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 07:24:36 -0400
+Subject: [PATCH 25/26] native32: run a lone ret/ret n that native code calls
+ with no lifted entry
+
+An empty function that only a data table points at (an atexit destructor
+with no body) is not in the catalog; the CRT calls it natively at exit and
+the non-executable guest page faulted. The one instruction is run on the
+native stack, as the CPU would.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index 274e5e0..de2e218 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -735,6 +735,18 @@ static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
+             ep->ContextRecord->Eip = (DWORD)(uintptr_t)cb_tramp;
+             return EXCEPTION_CONTINUE_EXECUTION;
+         }
++        /* A bare `ret` / `ret n` with no lifted entry: an empty function
++         * that only a data table points at (an atexit destructor with no
++         * body; the CRT calls it natively at exit). Run that one
++         * instruction on the native stack, exactly as the CPU would. */
++        const uint8_t* code = (const uint8_t*)(uintptr_t)pc;
++        if (code[0] == 0xC3 || code[0] == 0xC2) {
++            CONTEXT* c = ep->ContextRecord;
++            uint32_t ret = *(uint32_t*)(uintptr_t)c->Esp;
++            c->Esp += 4 + (code[0] == 0xC2 ? *(const uint16_t*)(code + 1) : 0);
++            c->Eip = ret;
++            return EXCEPTION_CONTINUE_EXECUTION;
++        }
+         fprintf(stderr, "[callback] Windows called guest 0x%08X, which is not lifted\n", pc);
+     }
+     return EXCEPTION_CONTINUE_SEARCH;
+-- 
+2.54.0.windows.1
+
