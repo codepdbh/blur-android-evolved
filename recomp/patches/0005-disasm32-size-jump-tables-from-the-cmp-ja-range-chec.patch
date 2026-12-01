@@ -1,0 +1,144 @@
+From 55df3106d26c01d1a0c8610a4fb738ef976bf000 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:05:13 -0400
+Subject: [PATCH 19/26] disasm32: size jump tables from the cmp/ja range check
+ in front of the jmp
+
+The reader tolerated one non-code slot and then kept going, so a table
+followed by a value that happens to be a code address got an extra arm
+(Blur 0x005CE690: 23 entries, the 25th slot is 0x00C4818B, mid-instruction
+elsewhere). The foreign bytes made the function look like junk and it was
+excluded. With 'cmp idx, N / ja' right before 'jmp [idx*4+T]' the table
+has exactly N+1 entries; without that pattern the old heuristic stays.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/disasm/disasm32.py | 80 +++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 71 insertions(+), 9 deletions(-)
+
+diff --git a/tools/disasm/disasm32.py b/tools/disasm/disasm32.py
+index 3fcbbbb..6f68dbf 100644
+--- a/tools/disasm/disasm32.py
++++ b/tools/disasm/disasm32.py
+@@ -180,13 +180,66 @@ class Function:
+         return sum(len(b.instructions) for b in self.blocks.values())
+ 
+ 
+-def table_entries(read, table, is_code, limit=256):
++_REG32 = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
++
++
++def switch_bound(read, jmp_va, index):
++    """Entry count of the switch whose `jmp [index*4 + table]` is at jmp_va,
++    from the range check MSVC puts directly in front of it:
++
++        cmp index, N  /  ja default  /  jmp [index*4 + table]
++
++    The table then has exactly N + 1 entries. None when that pattern is not
++    there (the caller falls back to reading until entries stop being code).
++    Without the bound the reader walked past the table: Blur's 0x005CE690
++    has 23 entries, the slot after them is not code, the one after that
++    happens to be (0x00C4818B, mid-instruction in another function), and
++    the bytes decoded from there made the whole function look like junk.
++    """
++    if jmp_va is None or index not in _REG32:
++        return None
++    r = _REG32.index(index)
++    for ja_len in (2, 6):                       # ja rel8 / ja rel32
++        ja = read(jmp_va - ja_len, ja_len)
++        if not ja or len(ja) < ja_len:
++            continue
++        if (ja_len == 2 and ja[0] != 0x77) or (ja_len == 6 and (ja[0], ja[1]) != (0x0F, 0x87)):
++            continue
++        at = jmp_va - ja_len
++        c3 = read(at - 3, 3)                    # cmp r32, imm8
++        if c3 and len(c3) == 3 and c3[0] == 0x83 and c3[1] == 0xF8 + r:
++            return c3[2] + 1 if c3[2] < 0x80 else None
++        c6 = read(at - 6, 6)                    # cmp r32, imm32
++        if c6 and len(c6) == 6 and c6[0] == 0x81 and c6[1] == 0xF8 + r:
++            n = int.from_bytes(c6[2:], 'little')
++            return n + 1 if n < 4096 else None
++        c5 = read(at - 5, 5)                    # cmp eax, imm32
++        if r == 0 and c5 and len(c5) == 5 and c5[0] == 0x3D:
++            n = int.from_bytes(c5[1:], 'little')
++            return n + 1 if n < 4096 else None
++    return None
++
++
++def table_entries(read, table, is_code, limit=256, jmp_va=None, index=None):
+     """The code addresses in a jump table at `table`, read with read(va, n).
+ 
+-    Stop at the first entry that is not a code address -- that is where the
+-    table ends. Shared by recursive descent and by the interior walk in
++    With the dispatching jmp's address and index register, the range check
++    in front of it gives the exact size (switch_bound). Otherwise stop at the
++    first entry that is not a code address -- that is where the table ends.
++    Shared by recursive descent and by the interior walk in
+     drop_mid_instruction_entries, which must reach the same switch arms.
+     """
++    n = switch_bound(read, jmp_va, index)
++    if n is not None:
++        out = []
++        for k in range(min(n, limit)):
++            raw = read(table + k * 4, 4)
++            if not raw or len(raw) < 4:
++                break
++            tgt = int.from_bytes(raw, 'little')
++            if is_code(tgt):
++                out.append(tgt)
++        return out
+     out = []
+     misses = 0
+     for k in range(limit):
+@@ -214,7 +267,13 @@ def table_entries(read, table, is_code, limit=256):
+ 
+ 
+ # `jmp dword ptr [idx*4 + table]`; with a base register the disp is not the table
+-_TABLE_JMP = re.compile(r"dword ptr \[\w+\*4 \+ (0x[0-9a-f]+)\]$")
++_TABLE_JMP = re.compile(r"dword ptr \[(\w+)\*4 \+ (0x[0-9a-f]+)\]$")
++
++
++def _table_index(op_str):
++    """The index register of a `jmp dword ptr [idx*4 + table]` operand."""
++    m = _TABLE_JMP.search(op_str.strip())
++    return m.group(1) if m else None
+ 
+ 
+ # Bytes decoded per linear scan inside a function. Straight-line code longer
+@@ -452,7 +511,8 @@ class Disassembler:
+         if op.type != X86_OP_MEM or op.mem.scale != 4 or not op.mem.index:
+             return []
+         return table_entries(self.read_bytes, op.mem.disp & 0xFFFFFFFF,
+-                             self.is_code_address, limit)
++                             self.is_code_address, limit, jmp_va=insn.address,
++                             index=_table_index(insn.op_str))
+ 
+     def disassemble_function(self, start_va: int, iat_map: dict = None) -> Optional[Function]:
+         """
+@@ -1166,8 +1226,9 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
+                         t = int(op, 16) if op.startswith("0x") else None
+                         sw = _TABLE_JMP.search(op) if m == "jmp" and t is None else None
+                         if sw:
+-                            for arm in table_entries(read_va, int(sw.group(1), 16),
+-                                                     lambda v: code_start <= v < code_end):
++                            for arm in table_entries(read_va, int(sw.group(2), 16),
++                                                     lambda v: code_start <= v < code_end,
++                                                     jmp_va=ins.address, index=sw.group(1)):
+                                 if addr <= arm < code_end and arm - addr < REACH \
+                                    and arm not in seen:
+                                     pending.append(arm)
+@@ -1298,8 +1359,9 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
+                 if sw:
+                     # A switch arm past a clamp is a dispatch too (MFC's
+                     # 0x004A4B70, cut by chunks it calls, lost 0x004A5025).
+-                    for t in table_entries(read_va, int(sw.group(1), 16),
+-                                           lambda v: code_start <= v < code_end):
++                    for t in table_entries(read_va, int(sw.group(2), 16),
++                                           lambda v: code_start <= v < code_end,
++                                           jmp_va=ins.address, index=sw.group(1)):
+                         if not (addr <= t < end or t in functions or (inside and inside(t))):
+                             wanted.add(t)
+                 for op in ins.operands:
+-- 
+2.54.0.windows.1
+

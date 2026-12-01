@@ -1,0 +1,234 @@
+From 0ed5960a266eec63ab3669f507e85c1c938d24e9 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:35:16 -0400
+Subject: [PATCH 22/26] Narrow-operand semantics; MSVC register-ABI math
+ helpers on the lifted registers
+
+lift32:
+- sar of a byte/word sign-extends first (it shifted in zeros for negatives)
+- cwd writes dx only (it cleared the upper half of edx)
+- adc/sbb on byte/word operands derive CF/SF/ZF/OF/PF from that width
+  (recomp_flags_adc_n / recomp_flags_sbb_n)
+- shifts of byte/word operands take PF from the result's own low byte
+
+native32: built-in shims for __libm_sse2_* (xmm0/xmm1 in, xmm0 out) and
+_CI* (x87 stack in/out). Through the bridge the real functions read the
+host's registers: exp(x) returned x, and _CIpow left its operands on the
+lifted x87 stack, shifting every later st(i) of the caller.
+
+Found with a differential run of every instruction form of a large
+binary against Unicorn; regression cases added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c     | 50 +++++++++++++++++++++++++++++++++
+ runtime/recomp32/recomp_types.h | 34 ++++++++++++++++++++++
+ tools/lift/difftest.py          | 16 +++++++++++
+ tools/lift/lift32.py            | 25 +++++++++++++----
+ 4 files changed, 119 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index f595270..8ad2b14 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -420,8 +420,58 @@ static void shim_CreateThread(void) {
+     g_esp += 4 + 6 * 4;
+ }
+ 
++/* MSVC CRT math helpers with register calling conventions.
++ *
++ * The bridge moves stack arguments and eax/edx/st(0) results, which covers
++ * every ordinary import. These do not take stack arguments at all:
++ *
++ *   __libm_sse2_<f>   argument(s) in xmm0 (and xmm1), result in xmm0
++ *   _CI<f>            argument(s) on the x87 stack -- st(0), and st(1) for
++ *                     the two-argument ones -- popped, result pushed
++ *
++ * Through the bridge the real function saw the HOST's xmm0 and x87 stack,
++ * not the guest's: exp(x) came back as x (xmm0 untouched), and a _CIpow left
++ * both of its operands on the lifted x87 stack, so every later st(i) in the
++ * caller read its neighbour. They are answered here, on the lifted registers,
++ * with the host's libm. All are cdecl with no stack arguments: pop the return
++ * address only. Two-argument order follows C: _CIpow is pow(st(1), st(0)),
++ * __libm_sse2_pow is pow(xmm0, xmm1). */
++#include <math.h>
++#define SSE2_1(name, expr) \
++    static void shim_libm_sse2_##name(void) { double x = g_xmm[0].f64[0]; g_xmm[0].f64[0] = (expr); g_esp += 4; }
++#define SSE2_2(name, expr) \
++    static void shim_libm_sse2_##name(void) { double x = g_xmm[0].f64[0], y = g_xmm[1].f64[0]; \
++                                              g_xmm[0].f64[0] = (expr); g_esp += 4; }
++#define CI_1(name, expr) \
++    static void shim_CI##name(void) { double x = fp_pop_impl(g_st, &g_fp_top); \
++                                      fp_push_impl(g_st, &g_fp_top, (expr)); g_esp += 4; }
++#define CI_2(name, expr) \
++    static void shim_CI##name(void) { double y = fp_pop_impl(g_st, &g_fp_top); \
++                                      double x = fp_pop_impl(g_st, &g_fp_top); \
++                                      fp_push_impl(g_st, &g_fp_top, (expr)); g_esp += 4; }
++SSE2_1(sin, sin(x)) SSE2_1(cos, cos(x)) SSE2_1(tan, tan(x))
++SSE2_1(asin, asin(x)) SSE2_1(acos, acos(x)) SSE2_1(atan, atan(x))
++SSE2_1(exp, exp(x)) SSE2_1(log, log(x)) SSE2_1(log10, log10(x))
++SSE2_2(pow, pow(x, y)) SSE2_2(atan2, atan2(x, y))
++CI_1(sin, sin(x)) CI_1(cos, cos(x)) CI_1(tan, tan(x))
++CI_1(asin, asin(x)) CI_1(acos, acos(x)) CI_1(atan, atan(x))
++CI_1(sinh, sinh(x)) CI_1(cosh, cosh(x)) CI_1(tanh, tanh(x))
++CI_1(exp, exp(x)) CI_1(log, log(x)) CI_1(log10, log10(x)) CI_1(sqrt, sqrt(x))
++CI_2(pow, pow(x, y)) CI_2(fmod, fmod(x, y)) CI_2(atan2, atan2(x, y))
++#undef SSE2_1
++#undef SSE2_2
++#undef CI_1
++#undef CI_2
++
+ static native32_shim_t g_builtin[] = {
+     { "CreateThread", shim_CreateThread },
++#define M(n) { "__libm_sse2_" #n, shim_libm_sse2_##n }
++    M(sin), M(cos), M(tan), M(asin), M(acos), M(atan), M(exp), M(log), M(log10), M(pow), M(atan2),
++#undef M
++#define M(n) { "_CI" #n, shim_CI##n }
++    M(sin), M(cos), M(tan), M(asin), M(acos), M(atan), M(sinh), M(cosh), M(tanh),
++    M(exp), M(log), M(log10), M(sqrt), M(pow), M(fmod), M(atan2),
++#undef M
+ };
+ 
+ int native32_bind(uint32_t base, native32_shim_t* shims, int nshims) {
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index d6cb053..d468256 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -689,6 +689,40 @@ static inline uint32_t recomp_flags_sbb(uint32_t a, uint32_t b, uint32_t c) {
+                              ((a ^ b) & (a ^ r)) >> 31);
+ }
+ 
++/*
++ * The same for a byte or word operand (w = 8 or 16). The 32-bit forms above
++ * read the carry out of bit 31 and the sign from bit 31, so `adc al, 0xEA`
++ * with al = 0x1F reported CF = 0 and SF from a bit the instruction never
++ * wrote. Here every flag comes from the operand's own width.
++ */
++static inline uint32_t recomp_flags_narrow(uint32_t r, uint32_t w, uint32_t cf,
++                                           uint32_t af, uint32_t of) {
++    uint32_t m = (w == 8) ? 0xFFu : 0xFFFFu;
++    uint32_t rw = r & m;
++    uint32_t e = RECOMP_EFLAGS_FIXED | (cf & 1u) | ((af & 1u) << 4) | ((of & 1u) << 11);
++    if (rw == 0) e |= 0x40u;                         /* ZF */
++    e |= ((rw >> (w - 1)) & 1u) << 7;                /* SF */
++    e |= recomp_parity8((uint8_t)rw) << 2;           /* PF */
++    return e;
++}
++
++static inline uint32_t recomp_flags_adc_n(uint32_t a, uint32_t b, uint32_t c, uint32_t w) {
++    uint32_t m = (w == 8) ? 0xFFu : 0xFFFFu;
++    a &= m; b &= m; c &= 1u;
++    uint32_t r = a + b + c;                          /* no overflow of 32 bits */
++    uint32_t rw = r & m;
++    return recomp_flags_narrow(r, w, (r >> w) & 1u, ((a ^ b ^ rw) >> 4) & 1u,
++                               ((~(a ^ b) & (a ^ rw)) >> (w - 1)) & 1u);
++}
++
++static inline uint32_t recomp_flags_sbb_n(uint32_t a, uint32_t b, uint32_t c, uint32_t w) {
++    uint32_t m = (w == 8) ? 0xFFu : 0xFFFFu;
++    a &= m; b &= m; c &= 1u;
++    uint32_t rw = (a - b - c) & m;
++    return recomp_flags_narrow(rw, w, a < b + c, ((a ^ b ^ rw) >> 4) & 1u,
++                               (((a ^ b) & (a ^ rw)) >> (w - 1)) & 1u);
++}
++
+ /*
+  * A rotate writes CF and leaves ZF, SF and OF alone.
+  *
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index ee8c67d..e2d7283 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -230,6 +230,22 @@ CASES = [
+     Case('fpu.fprem-truncates', bytes.fromhex('dd4608dd06d9f8dd1fddd8'),
+          mem={SCRATCH: struct.pack('<dd', 3.14159, -2.0)}),
+ 
++    # Narrow operands, found by running every instruction form of a large
++    # binary against Unicorn. A byte/word reads zero-extended, so each of
++    # these computed something from bits the instruction never owns.
++    Case('sar.r8-negative', bytes.fromhex('c0fb02'), {'ebx': 0x1234F080},   # sar bl, 2
++         undef=('OF', 'AF')),
++    Case('sar.r16-big-count', bytes.fromhex('66d3fa'), {'edx': 0x0000C005, 'ecx': 0x1F},  # sar dx, cl
++         undef=('OF', 'AF')),
++    Case('sar.r8-high', bytes.fromhex('c0fc07'), {'esp': STACK, 'eax': 0x00008100},       # sar ah, 7
++         undef=('OF', 'AF')),
++    Case('cwd.keeps-edx-high', bytes.fromhex('6699'), {'eax': 0x8000, 'edx': 0x40000000}),
++    Case('adc.r8-carry-out', bytes.fromhex('f914ea'), {'eax': 0x1F}),     # stc; adc al, 0xEA
++    Case('sbb.r8-sign', bytes.fromhex('f81c01'), {'eax': 0x00}),          # clc; sbb al, 1
++    Case('adc.m8-overflow', bytes.fromhex('f8101e'), {'ebx': 0x01}, mem={SCRATCH: b'\x7f'}),  # adc [esi], bl
++    Case('shl.r16-parity', bytes.fromhex('66c1e204'), {'edx': 0xF073EED1}, undef=('OF', 'AF')),
++    Case('shr.r8-parity', bytes.fromhex('c0eb02'), {'ebx': 0xA40CAE7D}, undef=('OF', 'AF')),
++
+     # Integer conversion, which is where a rounding mode disagreement shows up
+     # as a whole number rather than a last-place one.
+     Case('fpu.int-roundtrip', bytes.fromhex('db06db1f'),           # fild [esi]; fistp [edi]
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 8b6d49e..d9d9fb7 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -511,7 +511,12 @@ class Lifter:
+         which also retires the `shift.by-zero` divergence the harness carried.
+         """
+         aligned = res if width >= 32 else f"((uint32_t)({res}) << {32 - width})"
+-        return (f"if ({count}) {{ _flag_a = recomp_flags_pack({aligned}, _cf, 0, 0); "
++        packed = f"recomp_flags_pack({aligned}, _cf, 0, 0)"
++        if width < 32:
++            # Left-aligning a narrow result puts zeros in its low byte; PF is
++            # the parity of the result's own low byte.
++            packed = f"(({packed} & ~4u) | (recomp_parity8((uint8_t)({res})) << 2))"
++        return (f"if ({count}) {{ _flag_a = {packed}; "
+                 f"_flag_b = 0; _flag_k = FK_EFLAGS; }}")
+ 
+     def _flag_capture(self, a, b, width=32):
+@@ -1079,11 +1084,14 @@ class Lifter:
+                 a = self._fmt_read(ops[0])
+                 b, bn = self._shift_count(ops[1])
+                 w = op_bits(ops[0])
+-                res = f"((uint32_t)((int32_t){a} >> {b}))"
++                # A byte or word operand reads zero-extended; sign-extend it
++                # first, or `sar` of a negative byte/word shifts in zeros.
++                sx = f"(int32_t){a}" if w == 32 else f"(int32_t)(int{w}_t)({a})"
++                res = f"((uint32_t)(({sx}) >> {b}))"
+                 # sar must publish CF for a following rcr (the clip's `sar;rcr` lerp).
+                 lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'arith')}; {comment}")
+                 lines.append(self._shift_flags(res, b, w))
+-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){a} >> {b})')};")
++                lines.append(f"{self._fmt_write(ops[0], res)};")
+                 self._flag_state = None
+ 
+         # shld/shrd: double-precision shift (64-bit window across dst:src). Used pervasively
+@@ -1265,7 +1273,9 @@ class Lifter:
+                 cin = 'recomp_carry(_flag_k, _flag_a, _flag_b, _cf)' if self.precise_carry else '_cf'
+                 lines.append(f"{{ uint32_t _aa = {a}, _ab = {b}, _ac = {cin}; {comment}")
+                 lines.append(f"  {self._fmt_write(ops[0], '_aa + _ab + _ac')};")
+-                lines.append(f"  _flag_a = recomp_flags_adc(_aa, _ab, _ac); _flag_b = 0;")
++                w = op_bits(ops[0])
++                fl = f"recomp_flags_adc(_aa, _ab, _ac)" if w >= 32 else f"recomp_flags_adc_n(_aa, _ab, _ac, {w}u)"
++                lines.append(f"  _flag_a = {fl}; _flag_b = 0;")
+                 lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
+                 self._flag_state = None
+ 
+@@ -1304,7 +1314,9 @@ class Lifter:
+                 # previous instruction's.
+                 lines.append(f"{{ uint32_t _sa = {a}, _sb = {b}, _sc = {carry}; {comment}")
+                 lines.append(f"  {self._fmt_write(ops[0], value)};")
+-                lines.append(f"  _flag_a = recomp_flags_sbb(_sa, _sb, _sc); _flag_b = 0;")
++                w = op_bits(ops[0])
++                fl = f"recomp_flags_sbb(_sa, _sb, _sc)" if w >= 32 else f"recomp_flags_sbb_n(_sa, _sb, _sc, {w}u)"
++                lines.append(f"  _flag_a = {fl}; _flag_b = 0;")
+                 lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
+                 self._flag_state = None
+ 
+@@ -1938,7 +1950,8 @@ class Lifter:
+             lines.append(f"eax = (uint32_t)(int32_t)(int16_t)LO16(eax); {comment}")
+ 
+         elif m == 'cwd':
+-            lines.append(f"edx = ((int16_t)LO16(eax) < 0) ? 0xFFFFu : 0; {comment}")
++            # Writes dx only; the upper half of edx is kept.
++            lines.append(f"SET_LO16(edx, ((int16_t)LO16(eax) < 0) ? 0xFFFFu : 0u); {comment}")
+ 
+         elif m == 'cbw':
+             lines.append(f"SET_LO16(eax, (uint16_t)(int16_t)(int8_t)LO8(eax)); {comment}")
+-- 
+2.54.0.windows.1
+

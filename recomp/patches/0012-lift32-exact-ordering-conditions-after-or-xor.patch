@@ -1,0 +1,82 @@
+From 3c268889c496852abead55426fd2de2dcd54f82a Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:25:18 -0400
+Subject: [PATCH 26/26] lift32: exact ordering conditions after or/xor
+
+or/xor record their result as both flag operands, and the signed/unsigned
+ordering jccs/setccs/cmovs after them used the subtracting CMP_* macros:
+CMP_GE(r, r) is always true, CMP_L(r, r) never. With CF=OF=0 they are the
+same ZF/SF tests as after test/and, which TEST_*(r, r) computes exactly.
+d3dx9_42's constant-handle decoding (or [this+4], handle; jge by-name)
+took every handle for a name string and read through it. Regression cases
+added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/lift/difftest.py | 10 ++++++++++
+ tools/lift/lift32.py   | 17 +++++++----------
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index e2d7283..648030c 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -240,6 +240,16 @@ CASES = [
+     Case('sar.r8-high', bytes.fromhex('c0fc07'), {'esp': STACK, 'eax': 0x00008100},       # sar ah, 7
+          undef=('OF', 'AF')),
+     Case('cwd.keeps-edx-high', bytes.fromhex('6699'), {'eax': 0x8000, 'edx': 0x40000000}),
++    # Ordering conditions after or/xor (CF=OF=0, SF/ZF of the result). These
++    # paired with a subtracting CMP_* of (result, result) and were constant:
++    # `or edx, eax; jge` always jumped (d3dx9_42 handle decoding).
++    Case('or.setge-negative', bytes.fromhex('09c20f9dc3'), {'edx': 0, 'eax': 0xFE38F308, 'ebx': 0x55}),   # or edx,eax; setge bl
++    Case('or.setl-negative', bytes.fromhex('09c20f9cc3'), {'edx': 0, 'eax': 0xFE38F308, 'ebx': 0x55}),    # setl bl
++    Case('or.setg-zero', bytes.fromhex('09c20f9fc3'), {'edx': 0, 'eax': 0, 'ebx': 0x55}),                # setg bl
++    Case('or.setle-positive', bytes.fromhex('09c20f9ec3'), {'edx': 1, 'eax': 2, 'ebx': 0x55}),           # setle bl
++    Case('xor.setl-negative', bytes.fromhex('31c20f9cc3'), {'edx': 0x80000000, 'eax': 1, 'ebx': 0x55}),  # xor edx,eax; setl bl
++    Case('xor.setae', bytes.fromhex('31c20f93c3'), {'edx': 5, 'eax': 5, 'ebx': 0x55}),                   # setae bl (CF=0)
++    Case('or.setb', bytes.fromhex('09c20f92c3'), {'edx': 5, 'eax': 9, 'ebx': 0x55}),                     # setb bl (CF=0)
+     Case('adc.r8-carry-out', bytes.fromhex('f914ea'), {'eax': 0x1F}),     # stc; adc al, 0xEA
+     Case('sbb.r8-sign', bytes.fromhex('f81c01'), {'eax': 0x00}),          # clc; sbb al, 1
+     Case('adc.m8-overflow', bytes.fromhex('f8101e'), {'ebx': 0x01}, mem={SCRATCH: b'\x7f'}),  # adc [esi], bl
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 1dd2886..59100ff 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -652,11 +652,17 @@ class Lifter:
+ 
+         if setter == 'cmp':
+             return f"{cmp_macro}({ops})"
+-        elif setter in ('test', 'and'):
++        elif setter in ('test', 'and', 'or', 'xor'):
+             # After `test` (and `and`, whose result is the same value), CF=0 and
+             # OF=0, so the unsigned/signed-ordering jccs reduce to ZF/SF tests
+             # against the AND result -- NOT cmp(a,b), which would compare the two
+             # operands as if subtracted. Map them directly.
++            #
++            # or/xor leave the same CF=0/OF=0, and record their RESULT as both
++            # operands, so TEST_*(r, r) tests exactly r. They used to take the
++            # CMP_* pairing: `or edx, eax; jge` became CMP_GE(r, r), always
++            # true, and d3dx9_42's handle decoding (`or [this+4], handle; jge
++            # by-name`) treated every constant handle as a name string.
+             test_only = {
+                 'jbe': f"TEST_Z({ops})",  'ja':  f"TEST_NZ({ops})",   # CF=0: jbe==je, ja==jne
+                 'jb':  "0",               'jae': "1",                 # CF=0: jb never, jae always
+@@ -672,15 +678,6 @@ class Lifter:
+             # sub and cmp leave the same flags, and the CMP_* macros are written
+             # as a subtraction, so the pairing is exact.
+             return f"/* sub result */ {cmp_macro}({ops})"
+-        elif setter in ('or', 'xor'):
+-            # Logical ops clear CF and set ZF/SF from the result. `and` is
+-            # handled above, where the TEST_* macros compute exactly its result.
+-            # ponytail: or/xor keep the old pairing -- TEST_* computes `a & b`,
+-            # which is NOT their result, so an ordering jcc after one of them is
+-            # still approximate. Give them their own macros if one ever shows up.
+-            if test_macro:
+-                return f"/* {setter} result */ {test_macro}({ops})"
+-            return f"/* {setter} result */ {cmp_macro}({ops})"
+         elif setter == 'dec':
+             # dec's operands are (value, 1) and its result is value - 1, which
+             # is what a CMP_* macro computes. Same as sub.
+-- 
+2.54.0.windows.1
+

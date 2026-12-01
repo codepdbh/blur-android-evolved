@@ -1,0 +1,558 @@
+From 58befe4d4d95c7d12fc4f1f056280fb5b414984b Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 06:54:53 -0400
+Subject: [PATCH 24/26] RECOMP_THREADED: per-thread guest registers; atomic
+ xchg/lock; non-releasing fast imports
+
+native32 bridge: imports that cannot block on another guest thread or call
+back into guest code (CRT math/string/memory, Interlocked*, SetEvent,
+LeaveCriticalSection, ...) run without giving up the machine; the fair
+ticket lock otherwise queued the caller behind every waiting thread at each
+call (NATIVE32_NO_FAST / NATIVE32_FAST_EXCLUDE / native32_set_fast).
+
+RECOMP_THREADED (opt-in, every TU must agree): the register file, x87/SSE
+state, flags, fs base and g_cur_func are thread-local; mach_enter/leave only
+set up a thread once; lazy runtime tables take a small lock. Guest threads
+run lifted code in parallel as they ran on several CPUs.
+
+Atomicity for that mode: xchg with memory (implicitly locked) and
+lock-prefixed read-modify-writes go through one striped spinlock keyed by
+address, so mixed uses on one location exclude each other (Blur's SecuROM
+VM takes its context lock with lock dec byte and drops it with xchg byte).
+Single-machine builds are unchanged.
+
+Blur, Barcelona Oval: about 1 frame/s with the machine lock, 16-36 frames/s
+threaded; a full lap driven.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c     | 152 +++++++++++++++++++++++++++++---
+ runtime/native32/native32.h     |   5 ++
+ runtime/recomp32/recomp_simd.h  |  16 +++-
+ runtime/recomp32/recomp_types.h | 100 ++++++++++++++++++---
+ tools/lift/lift32.py            |  23 ++++-
+ 5 files changed, 269 insertions(+), 27 deletions(-)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index 8ad2b14..274e5e0 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -19,17 +19,24 @@
+ 
+ /* ------------------------------------------------------------ register file */
+ 
+-uint32_t  g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
+-double    g_st[8];
+-int       g_fp_top;
+-uint16_t  g_fpu_cw = 0x027F;
+-uint16_t  g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+-uint64_t  g_mm[8];
+-V128      g_xmm[8];
+-uint32_t  g_mxcsr = 0x1F80;
+-uint32_t  g_fs_base, g_gs_base;
++RECOMP_TLS uint32_t  g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
++RECOMP_TLS double    g_st[8];
++RECOMP_TLS int       g_fp_top;
++RECOMP_TLS uint16_t  g_fpu_cw = 0x027F;
++RECOMP_TLS uint16_t  g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
++RECOMP_TLS uint64_t  g_mm[8];
++RECOMP_TLS V128      g_xmm[8];
++RECOMP_TLS uint32_t  g_mxcsr = 0x1F80;
++RECOMP_TLS uint32_t  g_fs_base, g_gs_base;
+ ptrdiff_t g_mem_base = 0;
+-uint32_t  g_cur_func;
++RECOMP_TLS uint32_t  g_cur_func;
++#ifdef RECOMP_THREADED
++/* What the header defines weakly in the single-machine build. */
++RECOMP_TLS uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
++RECOMP_TLS int64_t  g_st_i64[8];
++RECOMP_TLS uint32_t g_backedges;
++volatile long g_recomp_stripes[64];   /* lock-prefixed instructions (recomp_locked_begin) */
++#endif
+ uint32_t  g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+ uint32_t  g_icall_trace_idx, g_icall_count;
+ 
+@@ -92,6 +99,11 @@ static void regs_load(const regs_t* r) {
+ static volatile LONG g_tk_next, g_tk_serving;
+ static volatile DWORD g_tk_owner;
+ static int g_tk_depth;
++#ifdef RECOMP_THREADED
++/* Every guest thread owns its registers: nothing to hand over. */
++static void mach_lock(void) {}
++static void mach_unlock(void) {}
++#else
+ static void mach_lock(void) {
+     DWORD me = GetCurrentThreadId();
+     if (g_tk_owner == me) { g_tk_depth++; return; }
+@@ -111,6 +123,7 @@ static void mach_unlock(void) {
+     InterlockedIncrement(&g_tk_serving);
+     WakeByAddressAll((void*)&g_tk_serving);
+ }
++#endif
+ static DWORD g_mach_tls = TLS_OUT_OF_INDEXES;
+ 
+ /* Argument slots copied per call. Reading past a callee's real arguments is
+@@ -163,13 +176,24 @@ void mach_enter(void) {
+         m->r.fpu_cw = 0x027F;
+         m->r.mxcsr = 0x1F80;
+         TlsSetValue(g_mach_tls, m);
++#ifdef RECOMP_THREADED
++        regs_load(&m->r);        /* once: the thread's registers live in TLS */
++#endif
+     }
++#ifdef RECOMP_THREADED
++    m->depth++;
++#else
+     if (m->depth++ == 0) regs_load(&m->r);
++#endif
+ }
+ 
+ void mach_leave(void) {
+     mstate* m = (mstate*)TlsGetValue(g_mach_tls);
++#ifdef RECOMP_THREADED
++    --m->depth;
++#else
+     if (--m->depth == 0) regs_save(&m->r);
++#endif
+     mach_unlock();
+ }
+ 
+@@ -177,6 +201,9 @@ void mach_leave(void) {
+  * Only the outermost claim can give it up; inside a callback the lock is
+  * still held further out, and the loop simply runs on. */
+ static void native32_yield(void) {
++#ifdef RECOMP_THREADED
++    return;                      /* nothing to hand over */
++#endif
+     mstate* m = (mstate*)TlsGetValue(g_mach_tls);
+     if (!m || m->depth != 1) return;
+     mach_leave();
+@@ -264,7 +291,9 @@ const char* native32_name(uint32_t va) {
+ 
+ void native32_add_name(uint32_t va, const char* dll, const char* fn);
+ static void add_name(uint32_t va, const char* dll, const char* fn) { native32_add_name(va, dll, fn); }
++static SRWLOCK g_name_lock = SRWLOCK_INIT;   /* writers only; readers race benignly */
+ void native32_add_name(uint32_t va, const char* dll, const char* fn) {
++    AcquireSRWLockExclusive(&g_name_lock);
+     if (g_name_n < MAX_NAMES && !native32_name(va)) {
+         _snprintf(g_names[g_name_n].name, sizeof g_names[0].name - 1, "%s!%s", dll, fn);
+         g_names[g_name_n].va = va;
+@@ -273,11 +302,12 @@ void native32_add_name(uint32_t va, const char* dll, const char* fn) {
+         g_name_idx[h] = (int16_t)(g_name_n + 1);
+         g_name_n++;
+     }
++    ReleaseSRWLockExclusive(&g_name_lock);
+ }
+ 
+ /* ------------------------------------------------------- guest -> Windows */
+ 
+-static uint32_t g_native_target;
++static RECOMP_TLS uint32_t g_native_target;
+ 
+ /* Synthetic VAs for hand shims: a reserved, never-committed range, so no real
+  * code or data can share an address with one. */
+@@ -286,6 +316,101 @@ static native32_shim_t* g_shims;
+ static int g_nshims;
+ #define IS_SHIM_VA(va) (g_shim_page && (va) >= g_shim_page && (va) < g_shim_page + 0x10000u)
+ 
++/* Imports that neither block on another guest thread nor call back into
++ * guest code run without giving up the machine. The machine lock is a fair
++ * ticket lock: every mach_leave/mach_enter pair queues the caller behind
++ * every waiting guest thread and saves/restores the whole register file, so
++ * a game that calls _copysign, Interlocked* and memcpy hundreds of thousands
++ * of times a second spent nearly all of its time handing the lock around
++ * (Blur: ~1.6 frames/s in a race, 98% of samples inside such calls).
++ *
++ * Patterns are "<dll>!<name>" (or a COM "<interface>!<method>" as the host
++ * names them); a trailing '*' matches a prefix. Only listed calls are fast:
++ * anything that may wait (EnterCriticalSection, WaitFor*, Sleep, file and
++ * window calls) still releases the machine, so a thread it waits for can run. */
++static const char* const g_fast_builtin[] = {
++    "MSVCR90.dll!_copysign", "MSVCR90.dll!_chgsign", "MSVCR90.dll!_finite", "MSVCR90.dll!_isnan",
++    "MSVCR90.dll!_fpclass", "MSVCR90.dll!memcpy", "MSVCR90.dll!memmove", "MSVCR90.dll!memset",
++    "MSVCR90.dll!memcmp", "MSVCR90.dll!memchr", "MSVCR90.dll!strlen", "MSVCR90.dll!strcmp",
++    "MSVCR90.dll!strncmp", "MSVCR90.dll!_stricmp", "MSVCR90.dll!_strnicmp", "MSVCR90.dll!strcpy",
++    "MSVCR90.dll!strncpy", "MSVCR90.dll!strcat", "MSVCR90.dll!strncat", "MSVCR90.dll!strchr",
++    "MSVCR90.dll!strrchr", "MSVCR90.dll!strstr", "MSVCR90.dll!tolower", "MSVCR90.dll!toupper",
++    "MSVCR90.dll!_snprintf", "MSVCR90.dll!sprintf", "MSVCR90.dll!_vsnprintf", "MSVCR90.dll!vsprintf",
++    "MSVCR90.dll!wcslen", "MSVCR90.dll!wcscpy", "MSVCR90.dll!wcscmp", "MSVCR90.dll!_wcsicmp",
++    "MSVCR90.dll!atoi", "MSVCR90.dll!atof", "MSVCR90.dll!strtol", "MSVCR90.dll!strtoul", "MSVCR90.dll!strtod",
++    "MSVCR90.dll!abs", "MSVCR90.dll!labs", "MSVCR90.dll!fabs", "MSVCR90.dll!floor", "MSVCR90.dll!ceil",
++    "MSVCR90.dll!sqrt", "MSVCR90.dll!sin", "MSVCR90.dll!cos", "MSVCR90.dll!tan", "MSVCR90.dll!atan",
++    "MSVCR90.dll!atan2", "MSVCR90.dll!asin", "MSVCR90.dll!acos", "MSVCR90.dll!exp", "MSVCR90.dll!log",
++    "MSVCR90.dll!log10", "MSVCR90.dll!pow", "MSVCR90.dll!fmod", "MSVCR90.dll!modf", "MSVCR90.dll!ldexp",
++    "MSVCR90.dll!frexp", "MSVCR90.dll!rand", "MSVCR90.dll!srand", "MSVCR90.dll!_errno",
++    "MSVCR90.dll!malloc", "MSVCR90.dll!free", "MSVCR90.dll!calloc", "MSVCR90.dll!realloc",
++    "MSVCR90.dll!_aligned_malloc", "MSVCR90.dll!_aligned_free", "MSVCR90.dll!_aligned_realloc",
++    "MSVCR90.dll!??2@YAPAXI@Z", "MSVCR90.dll!??3@YAXPAX@Z", "MSVCR90.dll!??_U@YAPAXI@Z", "MSVCR90.dll!??_V@YAXPAX@Z",
++    "KERNEL32.dll!Interlocked*", "KERNEL32.dll!GetCurrentThreadId", "KERNEL32.dll!GetCurrentThread",
++    "KERNEL32.dll!GetCurrentProcessId", "KERNEL32.dll!GetCurrentProcess", "KERNEL32.dll!QueryPerformanceCounter",
++    "KERNEL32.dll!QueryPerformanceFrequency", "KERNEL32.dll!GetTickCount", "KERNEL32.dll!GetSystemTimeAsFileTime",
++    "KERNEL32.dll!SetEvent", "KERNEL32.dll!ResetEvent", "KERNEL32.dll!ReleaseSemaphore", "KERNEL32.dll!ReleaseMutex",
++    "KERNEL32.dll!LeaveCriticalSection", "KERNEL32.dll!TryEnterCriticalSection",
++    "KERNEL32.dll!GetLastError", "KERNEL32.dll!SetLastError",
++    NULL,
++};
++static const char* const* g_fast_host;
++void native32_set_fast(const char* const* patterns) { g_fast_host = patterns; }
++
++static int fast_match(const char* const* pats, const char* name) {
++    for (; pats && *pats; pats++) {
++        size_t n = strlen(*pats);
++        if (n && (*pats)[n - 1] == '*' ? !_strnicmp(*pats, name, n - 1) : !_stricmp(*pats, name))
++            return 1;
++    }
++    return 0;
++}
++
++/* VA -> 1 fast / 2 not, decided once per target (callers hold the machine). */
++#define FAST_HASH 8192u
++static struct { uint32_t va; uint8_t kind; } g_fast_cache[FAST_HASH];
++static SRWLOCK g_fast_lock = SRWLOCK_INIT;   /* threaded build: lazy cache */
++static int native32_fast_locked(uint32_t va);
++static int native32_fast(uint32_t va) {
++    static int disabled = -1;                   /* NATIVE32_NO_FAST=1: old behaviour */
++    if (disabled < 0) disabled = getenv("NATIVE32_NO_FAST") != NULL;
++    if (disabled) return 0;
++    AcquireSRWLockExclusive(&g_fast_lock);
++    int f = native32_fast_locked(va);
++    ReleaseSRWLockExclusive(&g_fast_lock);
++    return f;
++}
++static int native32_fast_locked(uint32_t va) {
++    uint32_t h = (va * 2654435761u) & (FAST_HASH - 1);
++    for (uint32_t n = 0; n < FAST_HASH; n++, h = (h + 1) & (FAST_HASH - 1)) {
++        if (g_fast_cache[h].va == va) return g_fast_cache[h].kind == 1;
++        if (!g_fast_cache[h].va) {
++            const char* name = native32_name(va);
++            int f = name && (fast_match(g_fast_builtin, name) || fast_match(g_fast_host, name));
++            /* NATIVE32_FAST_EXCLUDE=<pattern>[,<pattern>...]: keep these on
++             * the releasing path (to find which calls a spin-wait needs to
++             * release the machine in). */
++            static char* excl[64];
++            static int excl_n = -1;
++            if (excl_n < 0) {
++                excl_n = 0;
++                const char* e = getenv("NATIVE32_FAST_EXCLUDE");
++                if (e) {
++                    char* copy = _strdup(e);
++                    for (char* t = strtok(copy, ","); t && excl_n < 63; t = strtok(NULL, ","))
++                        excl[excl_n++] = t;
++                }
++                excl[excl_n] = NULL;
++            }
++            if (f && excl_n && fast_match((const char* const*)excl, name)) f = 0;
++            g_fast_cache[h].va = va;
++            g_fast_cache[h].kind = f ? 1 : 2;
++            return f;
++        }
++    }
++    return 0;
++}
++
+ static void native_bridge(void) {
+     /* The guest's last error, as the previous native call left it: the trace
+      * below and mach_leave's TlsGetValue would reset it before this call. */
+@@ -321,7 +446,8 @@ static void native_bridge(void) {
+     rec->target = fn; rec->from = g_cur_func; rec->tid = GetCurrentThreadId();
+     rec->a0 = src[0]; rec->a1 = src[1]; rec->a2 = src[2]; rec->ret = 0xFFFFFFFFu; rec->done = 0;
+     if (!g_cur_import) g_cur_import = "(native)";
+-    mach_leave();
++    int fast = native32_fast(fn);
++    if (!fast) mach_leave();
+     SetLastError(guest_error);
+     /* The locals are reached through whatever base register the compiler
+      * chose, and the asm must leave it alone. MSVC uses ebp; clang-cl uses
+@@ -367,7 +493,7 @@ static void native_bridge(void) {
+      * value has to survive both ways across the bridge, into GetLastError
+      * itself and back out of FindNextFileA. */
+     DWORD last_error = GetLastError();
+-    mach_enter();
++    if (!fast) mach_enter();
+     if (st_ret) fp_push_impl(g_st, &g_fp_top, r_st);
+     g_cur_import = saved_import;
+     g_eax = r_eax;
+diff --git a/runtime/native32/native32.h b/runtime/native32/native32.h
+index 39ec227..8f47b3e 100644
+--- a/runtime/native32/native32.h
++++ b/runtime/native32/native32.h
+@@ -68,6 +68,11 @@ void mach_leave(void);
+ 
+ /* Name for a native address ("kernel32.dll!CreateFileA"), or NULL. */
+ const char* native32_name(uint32_t va);
++/* Extra imports the bridge may call without releasing the machine (they must
++ * not block on, or call back into, guest code). Patterns "<dll>!<name>", a
++ * trailing '*' matches a prefix; NULL-terminated; the array must outlive the
++ * process. NATIVE32_NO_FAST=1 disables the fast path entirely. */
++void native32_set_fast(const char* const* patterns);
+ 
+ /* Diagnostics: set before running. */
+ extern int native32_trace_native;     /* one line per native call */
+diff --git a/runtime/recomp32/recomp_simd.h b/runtime/recomp32/recomp_simd.h
+index a4518ba..635aab5 100644
+--- a/runtime/recomp32/recomp_simd.h
++++ b/runtime/recomp32/recomp_simd.h
+@@ -15,6 +15,18 @@
+ #include <string.h>
+ #include <math.h>
+ 
++#ifndef RECOMP_TLS      /* same rule as recomp_types.h: per-thread registers */
++#ifdef RECOMP_THREADED
++#if defined(_MSC_VER)
++#define RECOMP_TLS __declspec(thread)
++#else
++#define RECOMP_TLS __thread
++#endif
++#else
++#define RECOMP_TLS
++#endif
++#endif
++
+ typedef union {
+     float    f32[4];
+     double   f64[2];
+@@ -28,8 +40,8 @@ typedef union {
+     int64_t  i64[2];
+ } V128;
+ 
+-extern V128     g_xmm[8];
+-extern uint32_t g_mxcsr;          /* only the rounding field (bits 13-14) is honoured */
++extern RECOMP_TLS V128     g_xmm[8];
++extern RECOMP_TLS uint32_t g_mxcsr;          /* only the rounding field (bits 13-14) is honoured */
+ 
+ static inline V128 v128_q(uint64_t q) { V128 v; v.u64[0] = q; v.u64[1] = 0; return v; }
+ static inline V128 v128_d(uint32_t d) { V128 v; memset(&v, 0, sizeof v); v.u32[0] = d; return v; }
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index d468256..a05482a 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -28,8 +28,33 @@
+  * since most VC6 code uses FPO (Frame Pointer Omission).
+  * ============================================================ */
+ 
++/* RECOMP_THREADED: every guest thread gets its own register file (thread-
++ * local storage), so lifted code runs on several host cores at once, the way
++ * the original ran on several CPUs. Guest memory stays shared, and the guest's
++ * own synchronisation (Interlocked*, critical sections, events) runs natively,
++ * as it did. Without it one machine lock serialises all guest threads, and a
++ * game whose job system spin-waits across worker threads crawls (Blur: about
++ * one frame per second in a race). Every translation unit of a program --
++ * lifted code and runtime -- must agree on this macro. */
++#ifdef RECOMP_THREADED
++#ifdef RECOMP_X87_WINDOW
++#error "RECOMP_THREADED and RECOMP_X87_WINDOW cannot be combined"
++#endif
++#endif
++#ifndef RECOMP_TLS
++#ifdef RECOMP_THREADED
++#if defined(_MSC_VER)
++#define RECOMP_TLS __declspec(thread)
++#else
++#define RECOMP_TLS __thread
++#endif
++#else
++#define RECOMP_TLS
++#endif
++#endif
++
+ /* Volatile (caller-saved) registers */
+-extern uint32_t g_eax, g_ecx, g_edx, g_esp;
++extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ 
+ /* Callee-saved registers (also global for implicit parameter passing).
+  * ebp is global too, not a per-function local: MSVC's __EH_prolog sets its
+@@ -37,7 +62,7 @@ extern uint32_t g_eax, g_ecx, g_edx, g_esp;
+  * would discard it and every C++ EH function would then address off zero.
+  * Real x86 has one ebp; FPO functions that never touch it simply pass the
+  * caller's through, which is exactly the behaviour we want. */
+-extern uint32_t g_ebx, g_esi, g_edi, g_ebp;
++extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+ 
+ /* The x87 FPU stack is GLOBAL (8 shared registers), not per-function: helpers
+  * like __ftol receive their argument on the FPU stack from the caller, and the
+@@ -62,10 +87,10 @@ RECOMP_X87_DATA int     g_fp_sp = RECOMP_X87_SLOTS / 2;
+ #define g_st     (g_st_win + g_fp_sp)
+ #define g_st_i64 (g_st_i64_win + g_fp_sp)
+ #else
+-extern double   g_st[8];
++extern RECOMP_TLS double   g_st[8];
+ #endif
+-extern int      g_fp_top;
+-extern uint16_t g_fpu_cw;
++extern RECOMP_TLS int      g_fp_top;
++extern RECOMP_TLS uint16_t g_fpu_cw;
+ 
+ /* The arithmetic flags a function RETURNS with. The lazy flag state is local
+  * to each lifted function, but assembly and the CRT return results in flags:
+@@ -80,12 +105,16 @@ extern uint16_t g_fpu_cw;
+ #else
+ #define RECOMP_WEAK __attribute__((weak))
+ #endif
++#ifdef RECOMP_THREADED
++extern RECOMP_TLS uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;   /* defined by the runtime */
++#else
+ RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
++#endif
+ #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
+ #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
+ 
+ /* Segment registers (flat mode Win32 - effectively unused) */
+-extern uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
++extern RECOMP_TLS uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+ 
+ /* Function pointer type for recompiled functions */
+ typedef void (*recomp_func_t)(void);
+@@ -195,8 +224,8 @@ extern ptrdiff_t g_mem_base;
+ /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
+  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,
+  * so the runtime points g_fs_base at a simulated TIB (VA). cs/ds/es/ss are flat. */
+-extern uint32_t g_fs_base;
+-extern uint32_t g_gs_base;
++extern RECOMP_TLS uint32_t g_fs_base;
++extern RECOMP_TLS uint32_t g_gs_base;
+ #define FS_BASE  g_fs_base
+ #define GS_BASE  g_gs_base
+ 
+@@ -232,6 +261,47 @@ typedef double   recomp_f64_una;
+ #define MEMF(addr)   (*(RECOMP_MEM_QUAL recomp_f32_una *)ADDR(addr))
+ #define MEMD(addr)   (*(RECOMP_MEM_QUAL recomp_f64_una *)ADDR(addr))
+ 
++/* Atomicity. `xchg` with a memory operand is locked on x86 even without the
++ * prefix, and code uses it as a lock (Blur's SecuROM VM takes its contexts
++ * that way); `lock`-prefixed read-modify-writes are atomic too. Under one
++ * machine lock any plain C sequence was atomic already. With RECOMP_THREADED
++ * guest threads really run at once, so xchg becomes a host atomic exchange
++ * and a lock-prefixed instruction runs inside a striped spinlock keyed by its
++ * address (exact against other lifted lock-prefixed instructions; the guest's
++ * Interlocked* imports are the native ones and need nothing). */
++#if defined(RECOMP_THREADED)
++/* xchg and lock-prefixed instructions take the same striped spinlock, so they
++ * are atomic with respect to each other: code mixes them on one location
++ * (the SecuROM VM takes its context lock with `lock dec byte [x]` and drops
++ * it with `xchg byte [x], al`), and a hardware exchange landing between the
++ * read and the write of a locked C read-modify-write would be lost. */
++#if defined(_MSC_VER)
++#include <intrin.h>
++extern volatile long g_recomp_stripes[64];
++static inline void recomp_locked_begin(uint32_t a) {
++    volatile long* l = &g_recomp_stripes[(a >> 3) & 63];
++    while (_InterlockedExchange(l, 1)) while (*l) _mm_pause();
++}
++static inline void recomp_locked_end(uint32_t a) { _InterlockedExchange(&g_recomp_stripes[(a >> 3) & 63], 0); }
++#else
++extern volatile int g_recomp_stripes[64];
++static inline void recomp_locked_begin(uint32_t a) {
++    volatile int* l = &g_recomp_stripes[(a >> 3) & 63];
++    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) while (*l) { }
++}
++static inline void recomp_locked_end(uint32_t a) { __atomic_store_n(&g_recomp_stripes[(a >> 3) & 63], 0, __ATOMIC_RELEASE); }
++#endif
++static inline uint32_t recomp_xchg32(uint32_t a, uint32_t v) { recomp_locked_begin(a); uint32_t o = MEM32(a); MEM32(a) = v; recomp_locked_end(a); return o; }
++static inline uint32_t recomp_xchg16(uint32_t a, uint32_t v) { recomp_locked_begin(a); uint32_t o = MEM16(a); MEM16(a) = (uint16_t)v; recomp_locked_end(a); return o; }
++static inline uint32_t recomp_xchg8(uint32_t a, uint32_t v)  { recomp_locked_begin(a); uint32_t o = MEM8(a); MEM8(a) = (uint8_t)v; recomp_locked_end(a); return o; }
++#else
++static inline uint32_t recomp_xchg32(uint32_t a, uint32_t v) { uint32_t o = MEM32(a); MEM32(a) = v; return o; }
++static inline uint32_t recomp_xchg16(uint32_t a, uint32_t v) { uint32_t o = MEM16(a); MEM16(a) = (uint16_t)v; return o; }
++static inline uint32_t recomp_xchg8(uint32_t a, uint32_t v)  { uint32_t o = MEM8(a); MEM8(a) = (uint8_t)v; return o; }
++#define recomp_locked_begin(a) ((void)(a))
++#define recomp_locked_end(a)   ((void)(a))
++#endif
++
+ /* Set 32-bit values in memory (for rep stosd) */
+ static inline void MEMSET32(void* dst, uint32_t val, uint32_t count) {
+     uint32_t* p = (uint32_t*)dst;
+@@ -767,7 +837,7 @@ static inline uint32_t recomp_eflags_setcf(uint32_t kind, uint32_t a, uint32_t b
+  * wants them thread-local instead.
+  * ============================================================ */
+ 
+-extern uint64_t g_mm[8];
++extern RECOMP_TLS uint64_t g_mm[8];
+ 
+ #define MM_W(v, i)  ((int16_t)((uint64_t)(v) >> ((i) * 16)))
+ #define MM_D(v, i)  ((int32_t)((uint64_t)(v) >> ((i) * 32)))
+@@ -965,7 +1035,11 @@ static inline double fp_pop_impl(double* st, int* top) {
+     return val;
+ }
+ #else
++#ifdef RECOMP_THREADED
++extern RECOMP_TLS int64_t g_st_i64[8];   /* defined by the runtime */
++#else
+ RECOMP_SHARED_DATA int64_t g_st_i64[8] = {0};
++#endif
+ 
+ static inline void fp_push_impl(double* st, int* top, double val) {
+     /* Shift stack down, push new value */
+@@ -1077,7 +1151,7 @@ static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_v
+ 
+ /* The VA of the function currently executing (see RECOMP_ENTER below); an
+  * unresolved dispatch is far more useful with its caller named. */
+-extern uint32_t g_cur_func;
++extern RECOMP_TLS uint32_t g_cur_func;
+ 
+ /* ICALL trace ring buffer for crash diagnostics.
+  *
+@@ -1198,7 +1272,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ /* Always-on: the VA of the function currently executing. A plain global store
+  * (no call), so unlike the ring tracer below it doesn't force register reloads --
+  * useful for pinning a crash to a function without perturbing codegen. */
+-extern uint32_t g_cur_func;
++extern RECOMP_TLS uint32_t g_cur_func;
+ 
+ /* RECOMP_NATIVE_RANGE (bisection aid, see docs/HYBRID.md): a lifted function
+  * whose VA lies in [g_native_lo, g_native_hi) runs the ORIGINAL machine code
+@@ -1234,7 +1308,11 @@ void recomp_trace_enter(uint32_t va);
+  * all a native call does. The counter is global and unsynchronised on purpose:
+  * only the thread holding the machine runs lifted code. */
+ RECOMP_WEAK void (*recomp_yield_hook)(void);
++#ifdef RECOMP_THREADED
++extern RECOMP_TLS uint32_t g_backedges;   /* defined by the runtime */
++#else
+ RECOMP_WEAK uint32_t g_backedges;
++#endif
+ #ifndef RECOMP_YIELD_EVERY
+ #define RECOMP_YIELD_EVERY 0x10000u
+ #endif
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index d9d9fb7..1dd2886 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -734,6 +734,18 @@ class Lifter:
+         seq0 = self._flag_seq
+         self._insn_flag_width = 32    # only this instruction's _flag_capture narrows it
+         lines = self._lift_instruction(insn)
++        # A lock-prefixed read-modify-write of memory: atomic against other
++        # threads (recomp_locked_* are no-ops in a single-machine build).
++        pfx = bytes(insn.bytes)
++        k = 0
++        while k < len(pfx) and pfx[k] in (0xF0, 0xF2, 0xF3, 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67):
++            k += 1
++        if 0xF0 in pfx[:k] and lines:
++            mem = next((o for o in insn.operands if o.type == X86_OP_MEM
++                        and getattr(o.mem, 'segment', 0) not in (X86_REG_FS, X86_REG_GS)), None)
++            if mem is not None and insn.mnemonic not in ('lock xchg', 'xchg'):
++                a = self._fmt_mem_addr(mem.mem)
++                lines = [f"{{ uint32_t _la = {a}; recomp_locked_begin(_la);"] + lines + ["recomp_locked_end(_la); }"]
+         if self._flag_seq != seq0 and self._flag_state is not None:
+             fk = FLAG_KIND.get(self._flag_state[0], 'FK_CMP')
+             if self._insn_flag_width < 32:
+@@ -807,7 +819,16 @@ class Lifter:
+                 lines.append(f"{self._fmt_write(ops[0], addr)}; {comment}")
+ 
+         elif m == 'xchg':
+-            if len(ops) == 2:
++            memop = [o for o in ops if o.type == X86_OP_MEM
++                     and getattr(o.mem, 'segment', 0) not in (X86_REG_FS, X86_REG_GS)]
++            if len(ops) == 2 and len(memop) == 1 and memop[0].size in (1, 2, 4):
++                # xchg with memory is implicitly locked: an atomic exchange.
++                mo = memop[0]
++                ro = ops[1] if ops[0] is mo else ops[0]
++                addr = self._fmt_mem_addr(mo.mem)
++                lines.append(f"{{ uint32_t _tmp = recomp_xchg{mo.size * 8}({addr}, {self._fmt_read(ro)}); {comment}")
++                lines.append(f"  {self._fmt_write(ro, '_tmp')}; }}")
++            elif len(ops) == 2:
+                 a = self._fmt_read(ops[0])
+                 b = self._fmt_read(ops[1])
+                 lines.append(f"{{ uint32_t _tmp = {a}; {comment}")
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,69 @@
+From 4623215a637eb8bdce5deb6279fa699b7882417c Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:28:30 -0400
+Subject: [PATCH 21/26] lift32: fsincos leaves cos on top; fprem1 rounds the
+ quotient to nearest
+
+fsincos was lifted with sin and cos swapped (st0 = sin). fprem1 used fmod,
+which truncates the quotient like fprem. Both found by a differential test of
+every instruction form of a large lifted binary against Unicorn; regression
+cases added (the fprem1 one documents that Unicorn itself is wrong there).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/lift/difftest.py | 12 ++++++++++++
+ tools/lift/lift32.py   |  8 ++++++--
+ 2 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index 9a363df..ee8c67d 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -217,6 +217,18 @@ CASES = [
+          mem={SCRATCH: b'\x00\x00\x00\x00\x00\x00\x08@'}),
+     Case('fpu.abs', bytes.fromhex('dd06d9e1dd1f'),                 # fld; fabs; fstp
+          mem={SCRATCH: struct.pack('<d', -7.5)}),
++    # fsincos leaves cos on top and sin under it; the reverse order passes any
++    # test that only looks at one of them at 0.
++    Case('fpu.fsincos-order', bytes.fromhex('dd06d9fbdd1fdd5f08'),  # fld; fsincos; fstp [edi]; fstp [edi+8]
++         mem={SCRATCH: struct.pack('<d', 0.5)}),
++    # fprem1 rounds the quotient to nearest (IEEE remainder), fprem truncates.
++    Case('fpu.fprem1-rounds', bytes.fromhex('dd4608dd06d9f5dd1fddd8'),  # fld b; fld a; fprem1; fstp; fstp st0
++         mem={SCRATCH: struct.pack('<dd', 3.14159, -2.0)},
++         known='the reference is wrong here: Unicorn (QEMU) returns -2.85841 for '
++               'fprem1(3.14159, -2), but an IEEE remainder is at most half the divisor; '
++               'the model returns -0.85841 like remainder() and real hardware'),
++    Case('fpu.fprem-truncates', bytes.fromhex('dd4608dd06d9f8dd1fddd8'),
++         mem={SCRATCH: struct.pack('<dd', 3.14159, -2.0)}),
+ 
+     # Integer conversion, which is where a rounding mode disagreement shows up
+     # as a whole number rather than a last-place one.
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 167b5dd..8b6d49e 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -1857,7 +1857,10 @@ class Lifter:
+             # must read clear: fnstsw builds the status word from _fpu_cmp,
+             # and 1 is the state whose word has C2 = 0. Code after fprem only
+             # tests C2; C0/C1/C3 hold quotient bits nothing here reads.
+-            lines.append(f"_st[0] = fmod(_st[0], _st[1]); _fpu_cmp = 1; {comment}")
++            # fprem truncates the quotient (C fmod); fprem1 rounds it to
++            # nearest-even (IEEE remainder).
++            fn = 'remainder' if m == 'fprem1' else 'fmod'
++            lines.append(f"_st[0] = {fn}(_st[0], _st[1]); _fpu_cmp = 1; {comment}")
+ 
+         elif m == 'fscale':
+             lines.append(f"_st[0] *= pow(2.0, (double)(int)_st[1]); {comment}")
+@@ -1891,7 +1894,8 @@ class Lifter:
+             lines.append(f"_st[0] = cos(_st[0]); _fpu_cmp = 1; {comment}")
+ 
+         elif m == 'fsincos':
+-            lines.append(f"{{ double _a = _st[0]; _st[0] = cos(_a); fp_push(sin(_a)); }} _fpu_cmp = 1; {comment}")
++            # st(0) <- sin, then push cos: afterwards st(0) = cos, st(1) = sin.
++            lines.append(f"{{ double _a = _st[0]; _st[0] = sin(_a); fp_push(cos(_a)); }} _fpu_cmp = 1; {comment}")
+ 
+         elif m == 'fpatan':
+             lines.append(f"{{ double _v = fp_pop(); _st[0] = atan2(_v, _st[0]); }} {comment}")
+-- 
+2.54.0.windows.1
+

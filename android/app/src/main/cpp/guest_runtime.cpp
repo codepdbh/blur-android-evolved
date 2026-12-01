@@ -489,6 +489,8 @@ void d3dperfSetOptions(){ret(0,1);}
 recomp_func_t resolveFunction(const std::string& dll, const std::string& name) {
     if((dll=="shfolder.dll"||dll=="shell32.dll")&&name=="SHGetFolderPathA")return shellFolderPath;
     if(dll=="dsound.dll"&&(name=="#1"||name=="DirectSoundCreate"))return directSoundCreate;
+    if(dll=="dsound.dll"&&(name=="#11"||name=="DirectSoundCreate8"))return directSoundCreate;   // same object; it answers IID_IDirectSound8
+    if(dll=="dsound.dll"&&(name=="#2"||name=="DirectSoundEnumerateA"))return directSoundEnumerateA;
     if(dll=="dinput8.dll"&&name=="DirectInput8Create")return directInputCreate;
     if(dll=="xinput1_3.dll"&&(name=="#2"||name=="XInputGetState"))return xinputGetState;
     if(dll=="xinput1_3.dll"&&(name=="#3"||name=="XInputSetState"))return xinputSetState;
@@ -844,6 +846,7 @@ std::string connectGuestRuntime(const char* executable) {
         memory=std::make_unique<GuestMemory>();
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest memory base %p (host address = base + guest VA)",memory->base());
         testGuestHeaps(*memory);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
         heaps=std::make_unique<GuestHeaps>(*memory);

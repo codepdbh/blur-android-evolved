@@ -3,6 +3,13 @@ void logicalDrives(){ret(4,0);}
 void driveType(){auto path=lower(guestString(arg(0)));ret(path.empty()||path.rfind("c:",0)==0?3:1,1);}
 uint32_t fileError(){switch(errno){case ENOENT:return 2;case EACCES:case EPERM:return 5;case EEXIST:return 80;case ENOSPC:return 112;case EBADF:return 6;default:return 1;}}
 std::filesystem::path gamePath(std::string guest){
+    // "C:" / "C:name": relative to the current directory of that drive, the way
+    // the CRT's _fullpath asks for it (GetFullPathNameA("C:.")). Without this
+    // it read as a path outside the game folder and every pak was "missing".
+    if(guest.size()>=2&&guest[1]==':'&&std::isalpha((unsigned char)guest[0])&&(guest.size()==2||(guest[2]!='\\'&&guest[2]!='/'))){
+        std::string rest=guest.substr(2);guest=guestWorkingDirectory;
+        if(!rest.empty()){if(guest.back()!='\\')guest+='\\';guest+=rest;}
+    }
     std::replace(guest.begin(),guest.end(),'\\','/');auto normalized=lower(guest);
     if(normalized=="c:/blur")guest.clear();
     else if(normalized.rfind("c:/blur/",0)==0)guest=guest.substr(8);
@@ -53,18 +60,38 @@ void longPath(){
     if(arg(2)<=result.size()){ret(result.size()+1,3);return;}std::memcpy(ptr(arg(1),result.size()+1),result.c_str(),result.size()+1);ret(result.size(),3);
 }
 void createFile(){
-    auto path=gamePath(guestString(arg(0)));uint32_t access=arg(1),disposition=arg(4),flags=arg(5);
-    if(flags&0x40000000u)throw GuestStop("Overlapped CreateFile requires asynchronous file service");
+    auto guestName=guestString(arg(0));
+    auto path=gamePath(guestName);uint32_t access=arg(1),disposition=arg(4),flags=arg(5);
+    (void)flags;  // FILE_FLAG_OVERLAPPED: reads complete at once (readFile), as Blur's pak reads do on Windows
     int options=access&0x40000000u?(access&0x80000000u?O_RDWR:O_WRONLY):O_RDONLY;
     switch(disposition){case 1:options|=O_CREAT|O_EXCL;break;case 2:options|=O_CREAT|O_TRUNC;break;case 3:break;case 4:options|=O_CREAT;break;case 5:options|=O_TRUNC;break;default:lastError=87;ret(UINT32_MAX,7);return;}
     if(languageMarker(path)<0){lastError=2;ret(UINT32_MAX,7);return;}
     bool existed=std::filesystem::exists(path);
     int descriptor=disposition==3&&!(access&0x40000000u)&&discCheckSwitch(path) ? ::open("/dev/null",O_RDONLY|O_CLOEXEC) : ::open(path.c_str(),options|O_CLOEXEC,0600);
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest file %s access=%x disposition=%u",path.filename().string().c_str(),access,disposition);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest file %s -> %s access=%x disposition=%u flags=%x",guestName.c_str(),path.filename().string().c_str(),access,disposition,flags);
     if(descriptor<0){lastError=fileError();ret(UINT32_MAX,7);return;}uint32_t handle=nextFileHandle++;fileHandles.emplace(handle,descriptor);lastError=(disposition==2||disposition==4)&&existed?183:0;ret(handle,7);
 }
 void readFile(){
-    auto file=fileHandles.find(arg(0));if(file==fileHandles.end()){lastError=6;ret(0,5);return;}if(arg(4))throw GuestStop("Overlapped ReadFile pending");
+    auto file=fileHandles.find(arg(0));if(file==fileHandles.end()){lastError=6;ret(0,5);return;}
+    if(uint32_t overlapped=arg(4)){
+        // Overlapped read: done now, at the OVERLAPPED offset, and reported as an
+        // operation that completed synchronously (Internal = STATUS_SUCCESS,
+        // InternalHigh = bytes, event signaled); at or past the end of the file
+        // Windows fails it with ERROR_HANDLE_EOF.
+        uint64_t offset=uint64_t(read32(overlapped+8))|(uint64_t(read32(overlapped+12))<<32);
+        auto* target=static_cast<uint8_t*>(ptr(arg(1),arg(2)));uint32_t total=0;
+        while(total<arg(2)){
+            ssize_t count=::pread(file->second,target+total,arg(2)-total,off_t(offset+total));
+            if(count<0){if(errno==EINTR)continue;lastError=fileError();ret(0,5);return;}
+            if(!count)break;
+            total+=uint32_t(count);
+        }
+        write32(overlapped,total||!arg(2)?0u:0xC0000011u);write32(overlapped+4,total);   // STATUS_SUCCESS / STATUS_END_OF_FILE
+        if(uint32_t event=read32(overlapped+16)){auto e=eventHandles.find(event);if(e!=eventHandles.end())e->second->signaled=true;}
+        if(arg(3))write32(arg(3),total);
+        if(!total&&arg(2)){lastError=38;ret(0,5);return;}   // ERROR_HANDLE_EOF
+        lastError=0;ret(1,5);return;
+    }
     // ReadFile on a Windows disk file returns everything up to the end of the file;
     // read() on Android's shared storage (FUSE) may return less, and the game used the
     // rest of its buffer as loaded data (chunk walks and string reads off the end of
@@ -108,7 +135,10 @@ void setEndOfFile(){auto file=fileHandles.find(arg(0));if(file==fileHandles.end(
     auto position=::lseek(file->second,0,SEEK_CUR);if(position<0||::ftruncate(file->second,position)){lastError=fileError();ret(0,1);return;}ret(1,1);
 }
 void fileSize(){auto file=fileHandles.find(arg(0));struct stat status{};if(file==fileHandles.end()){lastError=6;ret(UINT32_MAX,2);return;}if(fstat(file->second,&status)){lastError=fileError();ret(UINT32_MAX,2);return;}uint64_t size=status.st_size;if(arg(1))write32(arg(1),size>>32);lastError=0;ret(size,2);}
-void fileAttributes(){auto path=gamePath(guestString(arg(0)));struct stat status{};if(discCheckSwitch(path)){ret(0x20,1);return;}if(languageMarker(path)<0){lastError=2;ret(UINT32_MAX,1);return;}if(stat(path.c_str(),&status)){lastError=fileError();ret(UINT32_MAX,1);return;}ret(S_ISDIR(status.st_mode)?0x10:0x20,1);}
+void fileAttributes(){
+    {static unsigned logged=0;if(++logged<=40){auto requested=guestString(arg(0));auto mapped=gamePath(requested);struct stat st{};
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","GetFileAttributesA(\"%s\") -> %s %s",requested.c_str(),mapped.c_str(),stat(mapped.c_str(),&st)?"missing":"exists");}}
+    auto path=gamePath(guestString(arg(0)));struct stat status{};if(discCheckSwitch(path)){ret(0x20,1);return;}if(languageMarker(path)<0){lastError=2;ret(UINT32_MAX,1);return;}if(stat(path.c_str(),&status)){lastError=fileError();ret(UINT32_MAX,1);return;}ret(S_ISDIR(status.st_mode)?0x10:0x20,1);}
 void setFilePointer(){
     auto file=fileHandles.find(arg(0));if(file==fileHandles.end()){lastError=6;ret(UINT32_MAX,4);return;}
     uint32_t method=arg(3),high=arg(2);if(method>2){lastError=87;ret(UINT32_MAX,4);return;}
@@ -187,6 +217,7 @@ void fullPathName(){
     uint32_t capacity=arg(1),out=arg(2),part=arg(3);if(capacity<=logical.size()){ret(uint32_t(logical.size()+1),4);return;}
     if(!out||!memory->writable(out,logical.size()+1)||(part&&!memory->writable(part,4))){lastError=87;ret(0,4);return;}
     std::memcpy(ptr(out,logical.size()+1),logical.c_str(),logical.size()+1);
+    {static unsigned logged=0;if(++logged<=40)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","GetFullPathNameA(\"%s\") -> \"%s\"",requested.c_str(),logical.c_str());}
     if(part)write32(part,logical.back()=='\\'?0:out+uint32_t(logical.find_last_of('\\')+1));ret(uint32_t(logical.size()),4);
 }
 // DeleteFileA / MoveFileA inside the game folder (gamePath refuses anything outside it).

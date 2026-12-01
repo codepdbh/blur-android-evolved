@@ -284,7 +284,21 @@ void currentDirectoryW(){
     ret(uint32_t(p.size()),2);
 }
 
+// ---- overlapped file I/O: every read completes inside ReadFile (guest_files.inc) ----
+// BOOL GetOverlappedResult(file, overlapped, transferred, wait)
+void getOverlappedResult(){
+    uint32_t overlapped=arg(1),transferred=arg(2);
+    if(!overlapped){lastError=87;ret(0,4);return;}
+    uint32_t status=read32(overlapped),bytes=read32(overlapped+4);
+    if(transferred)write32(transferred,bytes);
+    if(status==0xC0000011u){lastError=38;ret(0,4);return;}   // STATUS_END_OF_FILE -> ERROR_HANDLE_EOF
+    if(status){lastError=31;ret(0,4);return;}
+    ret(1,4);
+}
+void cancelIo(){ret(1,1);}   // nothing is ever pending
+
 const std::map<std::string,recomp_func_t> blurKernelFunctions={
+    {"GetOverlappedResult",getOverlappedResult},{"CancelIo",cancelIo},
     {"SetCurrentDirectoryA",setCurrentDirectoryA},{"SetCurrentDirectoryW",setCurrentDirectoryW},{"GetCurrentDirectoryW",currentDirectoryW},
     {"GetEnvironmentVariableA",getEnvironmentVariableA},{"SetEnvironmentVariableA",setEnvironmentVariableA},
     {"SetEnvironmentVariableW",setEnvironmentVariableW},

@@ -1,0 +1,91 @@
+From 37cacf084ddaac4e323453f87d200d960db24911 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:56:55 -0400
+Subject: [PATCH 18/26] lift32: rep movs with exact element-wise semantics on
+ harmful overlap
+
+memmove differs from the CPU when a forward copy's destination starts
+inside its source: MSVC's 'rep movsd' zero-fill idiom spreads the first
+element that way. libtommath's Montgomery reduction zeroes its work array
+like this; with memmove it kept stale stack data, RSA results came out
+unreduced and Blur's signed gamedata.pak failed verification.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_types.h | 33 +++++++++++++++++++++++++++++++++
+ tools/lift/lift32.py            | 13 +++++++------
+ 2 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 5286bd3..d6cb053 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -245,6 +245,39 @@ static inline void MEMSET16(void* dst, uint16_t val, uint32_t count) {
+     for (uint32_t i = 0; i < count; i++) p[i] = val;
+ }
+ 
++/* `rep movs{b,w,d}` with the CPU's exact semantics: one element at a time, in
++ * the direction DF says. memmove is NOT that when the ranges overlap the
++ * "wrong" way: a forward copy whose destination starts inside the source
++ * (dst = src + 8) re-reads what it just wrote, so the first element spreads
++ * through the whole destination. MSVC uses exactly that as a fill --
++ *     mov [esi], 0 / mov [esi+4], 0 / lea edi, [esi+8] / rep movsd
++ * zeroes libtommath's Montgomery work array -- and memmove left the array's
++ * old stack contents there instead, so RSA came out unreduced and Blur's
++ * signed gamedata.pak failed to verify. The plain memmove stays the fast path
++ * whenever the overlap cannot change the result. dst/src are host pointers to
++ * the first element the CPU touches (the lowest one when copying down). */
++static inline void recomp_rep_movs(void* dst, const void* src, uint32_t bytes, uint32_t esz, int forward) {
++    uint8_t* d = (uint8_t*)dst;
++    const uint8_t* s = (const uint8_t*)src;
++    if (forward ? !(d > s && d < s + bytes) : !(d < s && d + bytes > s)) {
++        memmove(d, s, bytes);
++        return;
++    }
++    /* each element is read whole before it is written, as the CPU does */
++    uint8_t t[4];
++    if (forward) {
++        for (uint32_t o = 0; o < bytes; o += esz) {
++            for (uint32_t k = 0; k < esz; k++) t[k] = s[o + k];
++            for (uint32_t k = 0; k < esz; k++) d[o + k] = t[k];
++        }
++    } else {
++        for (uint32_t o = bytes; o >= esz; o -= esz) {
++            for (uint32_t k = 0; k < esz; k++) t[k] = s[o - esz + k];
++            for (uint32_t k = 0; k < esz; k++) d[o - esz + k] = t[k];
++        }
++    }
++}
++
+ /* ============================================================
+  * Stack Operations
+  * ============================================================ */
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 1cd9bf5..167b5dd 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -1340,14 +1340,15 @@ class Lifter:
+                     # path for an overlapping blit, and it smashed the object
+                     # sitting after its destination.
+                     #
+-                    # memmove, not memcpy: overlap is the whole reason the
+-                    # backward form exists.
++                    # Not memmove either: an overlapping forward copy re-reads
++                    # what it wrote (MSVC's `rep movsd` zero-fill idiom), see
++                    # recomp_rep_movs in recomp_types.h.
+                     lines.append(
+                         f"{{ uint32_t _n = ecx, _b = _n * {esz}u; {comment}"
+-                        f" if (_df > 0) {{ memmove((void*)ADDR(edi),"
+-                        f" (void*)ADDR(esi), _b); esi += _b; edi += _b; }}"
+-                        f" else {{ memmove((void*)ADDR(edi - _b + {esz}u),"
+-                        f" (void*)ADDR(esi - _b + {esz}u), _b);"
++                        f" if (_df > 0) {{ recomp_rep_movs((void*)ADDR(edi),"
++                        f" (void*)ADDR(esi), _b, {esz}u, 1); esi += _b; edi += _b; }}"
++                        f" else {{ recomp_rep_movs((void*)ADDR(edi - _b + {esz}u),"
++                        f" (void*)ADDR(esi - _b + {esz}u), _b, {esz}u, 0);"
+                         f" esi -= _b; edi -= _b; }} ecx = 0; }}")
+                 elif esz == 1:
+                     lines.append(f"MEM8(edi) = MEM8(esi); esi += _df; edi += _df; {comment}")
+-- 
+2.54.0.windows.1
+
