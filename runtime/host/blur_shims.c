@@ -13,6 +13,7 @@
 #include "nfs_runtime.h"
 #include "nfs_log.h"
 #include "blur_vpad.h"
+uint32_t nfs_d3d9_frames(void);   /* d3d9_trace.c */
 
 #define ARG(i) (*(uint32_t *)(uintptr_t)(g_esp + 4 + 4 * (i)))
 #define RET(v, nargs) do { g_eax = (uint32_t)(v); g_esp += 4 + 4 * (nargs); } while (0)
@@ -256,7 +257,7 @@ static void shim_XInputGetState(void) {
     uint8_t *st = (uint8_t *)(uintptr_t)ARG(1);
     if (idx == 0 && blur_vpad_enabled() && st) {
         blur_vpad_state s;
-        blur_vpad_script_tick(GetTickCount() - g_pad_t0);
+        blur_vpad_script_tick(GetTickCount() - g_pad_t0, nfs_d3d9_frames());
         uint32_t packet = blur_vpad_get(&s);
         static uint16_t s_last;
         if (s.buttons != s_last) {

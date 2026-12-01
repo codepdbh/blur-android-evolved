@@ -5,8 +5,11 @@
  *     <button>[+<button>...]@<ms>[:<hold ms>][,...]
  *   e.g. "A@60000,START@65000:300,LT=255@70000:2000,LX=-32000@72000:500"
  * Buttons: A B X Y START BACK LB RB LS RS UP DOWN LEFT RIGHT; analog
- * LT/RT/LX/LY/RX/RY take "=<value>". Times are ms since the script loaded;
- * default hold 150 ms. Entries may overlap; the state is their union.
+ * LT/RT/LX/LY/RX/RY take "=<value>". Times are ms since the script loaded,
+ * or presented frames when written "f<n>" ("A@f4200:f30" holds A for 30
+ * frames from frame 4200): frame times keep a script on the game's own
+ * progress when its speed changes. Default hold 150 ms (or 5 frames).
+ * Entries may overlap; the state is their union.
  */
 #include "blur_vpad.h"
 #include <stdlib.h>
@@ -53,7 +56,7 @@ uint32_t blur_vpad_get(blur_vpad_state *out) {
 /* ---- test script ---- */
 #define SCRIPT_MAX 64
 enum { AX_NONE, AX_LT, AX_RT, AX_LX, AX_LY, AX_RX, AX_RY };
-typedef struct { uint16_t buttons; int axis; int value; uint32_t at, hold; } step_t;
+typedef struct { uint16_t buttons; int axis; int value; uint32_t at, hold; int by_frame; } step_t;
 static step_t g_steps[SCRIPT_MAX];
 static int g_nsteps;
 
@@ -86,7 +89,7 @@ int blur_vpad_script_load(const char *script) {
     g_nsteps = 0;
     const char *p = script;
     while (p && *p && g_nsteps < SCRIPT_MAX) {
-        step_t s = { 0, AX_NONE, 0, 0, 150 };
+        step_t s = { 0, AX_NONE, 0, 0, 150, 0 };
         const char *at = strchr(p, '@');
         if (!at) break;
         for (const char *t = p; t < at;) {          /* terms joined by '+' */
@@ -96,8 +99,14 @@ int blur_vpad_script_load(const char *script) {
             t = plus ? plus + 1 : at;
         }
         char *end;
-        s.at = (uint32_t)strtoul(at + 1, &end, 10);
-        if (*end == ':') s.hold = (uint32_t)strtoul(end + 1, &end, 10);
+        const char *t = at + 1;
+        if (*t == 'f') { s.by_frame = 1; s.hold = 5; t++; }
+        s.at = (uint32_t)strtoul(t, &end, 10);
+        if (*end == ':') {
+            t = end + 1;
+            if (*t == 'f') t++;
+            s.hold = (uint32_t)strtoul(t, &end, 10);
+        }
         g_steps[g_nsteps++] = s;
         p = *end == ',' ? end + 1 : NULL;
     }
@@ -105,13 +114,14 @@ int blur_vpad_script_load(const char *script) {
     return g_nsteps;
 }
 
-void blur_vpad_script_tick(uint32_t ms) {
+void blur_vpad_script_tick(uint32_t ms, uint32_t frame) {
     if (!g_nsteps) return;
     blur_vpad_state s;
     memset(&s, 0, sizeof s);
     for (int i = 0; i < g_nsteps; i++) {
         const step_t *st = &g_steps[i];
-        if (ms < st->at || ms >= st->at + st->hold) continue;
+        uint32_t now = st->by_frame ? frame : ms;
+        if (now < st->at || now >= st->at + st->hold) continue;
         s.buttons |= st->buttons;
         switch (st->axis) {
         case AX_LT: s.lt = (uint8_t)st->value; break;

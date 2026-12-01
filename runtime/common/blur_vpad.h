@@ -39,8 +39,9 @@ void blur_vpad_enable(int on);
 void blur_vpad_set(const blur_vpad_state *s);
 /* Current state and packet number. */
 uint32_t blur_vpad_get(blur_vpad_state *out);
-/* Host test script: advance to time `ms` since start (no-op without one). */
-void blur_vpad_script_tick(uint32_t ms);
+/* Host test script: advance to `ms` since start and presented frame `frame`
+ * (no-op without a script). */
+void blur_vpad_script_tick(uint32_t ms, uint32_t frame);
 /* Parse BLUR_PAD (host) or an equivalent script string; enables the pad. */
 int blur_vpad_script_load(const char *script);
 

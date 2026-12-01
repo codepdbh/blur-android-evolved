@@ -14,6 +14,13 @@ if(NOT GENERATED)
 endif()
 set(INCLUDES "${CMAKE_SOURCE_DIR}/runtime/common" "${RT}/recomp32" "${RT}/native32" "${RT}/hybrid" "${NFS_CORE}/src/runtime" "${NFS_CORE}/src/platform" "${GEN}")
 set(DEFINITIONS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL RECOMP_NATIVE_RANGE _CRT_SECURE_NO_WARNINGS)
+# -DBLUR_THREADED=ON: guest threads run lifted code in parallel, each with its
+# own register file (pcrecomp RECOMP_THREADED) instead of taking turns under
+# one machine lock. Every source file must be built the same way.
+option(BLUR_THREADED "Per-thread guest registers, no machine lock" OFF)
+if(BLUR_THREADED)
+  list(APPEND DEFINITIONS RECOMP_THREADED)
+endif()
 # DIAGNOSTIC (off by default): -DBLUR_CALLTRACE_GEN=recomp_0139;... builds
 # those generated files with a RECOMP_CALL that logs every direct call's
 # callee, arguments and return value (runtime/host/blur_calltrace.h; enabled
@@ -43,7 +50,8 @@ foreach(relative src/host/profiler.c src/runtime/d3d9_trace.c src/runtime/dinput
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_CORE}/${relative}")
 endforeach()
 add_executable(Blur-Recompiled
-  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/host/blur_vm_trace.c runtime/host/blur_shot.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c runtime/common/blur_vpad.c
+  runtime/host/main.c runtime/host/blur_runtime.c runtime/host/blur_shims.c runtime/host/blur_vm_trace.c runtime/host/blur_shot.c
+    runtime/host/blur_profile.c runtime/common/blur_setjmp.c runtime/common/blur_widescreen.c runtime/common/blur_vpad.c
   ${SHARED_SOURCES} "${RT}/native32/native32.c"
   "${RT}/hybrid/hybrid.c" "${RT}/recomp32/image_loader.c" "${RT}/recomp32/recomp_trace.c"
   $<TARGET_OBJECTS:blur_generated>)
