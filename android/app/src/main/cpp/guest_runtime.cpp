@@ -198,13 +198,17 @@ int64_t steadyMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(
 void startStallWatch(){
     static std::once_flag started;
     std::call_once(started,[]{std::thread([]{
-        int64_t reportedFor=0;
+        int64_t reportedFor=0,forcedAt=0;
+        // `adb shell touch .../files/dump_threads` asks for the same report every
+        // 20 s while frames keep coming (a loading thread stuck behind a movie).
+        static const char* const forceMarker="/storage/emulated/0/Android/data/com.androidevolved.blur/files/dump_threads";
         while(!stopRequested.load()){
             std::this_thread::sleep_for(std::chrono::seconds(2));
             int64_t last=lastPresentMs.load(),idle=steadyMs()-last;
-            if(guestPaused.load()||idle<12000||reportedFor==last)continue;
-            reportedFor=last;
-            NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest stall: no frame for %lld s; guest threads:",static_cast<long long>(idle/1000));
+            bool forced=access(forceMarker,F_OK)==0&&steadyMs()-forcedAt>=20000;
+            if(!forced&&(guestPaused.load()||idle<12000||reportedFor==last))continue;
+            if(forced)forcedAt=steadyMs();else reportedFor=last;
+            NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest %s: no frame for %lld s; guest threads:",forced?"thread report":"stall",static_cast<long long>(idle/1000));
             std::lock_guard<std::mutex> lock(threadTracesMutex);
             for(auto& [id,trace]:threadTraces){
                 const char* wait=trace->wait.load();uint32_t handle=trace->handle.load();

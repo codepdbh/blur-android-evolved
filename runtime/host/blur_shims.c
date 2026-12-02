@@ -62,6 +62,18 @@ static void shim_ReadFile(void) {
                        (LPOVERLAPPED)(uintptr_t)ARG(4));
     DWORD err = GetLastError();
     LONG n = InterlockedIncrement(&g_reads);
+    if (n <= 400) {   /* same line as the Android runtime's, for a byte-for-byte comparison */
+        const OVERLAPPED *ov = (const OVERLAPPED *)(uintptr_t)ARG(4);
+        unsigned long long off = ov ? ((unsigned long long)ov->OffsetHigh << 32 | ov->Offset) : 0;
+        DWORD bytes = got ? *got : 0;
+        uint32_t h = 2166136261u;
+        const uint8_t *p = (const uint8_t *)(uintptr_t)ARG(1);
+        for (DWORD i = 0; ok && i < bytes; i++) h = (h ^ p[i]) * 16777619u;
+        char name[MAX_PATH] = "?";
+        DWORD len = GetFinalPathNameByHandleA((HANDLE)(uintptr_t)ARG(0), name, sizeof name, 0);
+        const char *base = len ? strrchr(name, '\\') : NULL;
+        NFS_LOG(FILE, "READ %s @%llu n=%u got=%u fnv=%08x", base ? base + 1 : name, off, ARG(2), (unsigned)bytes, h);
+    }
     if (n <= READ_LOG_MAX || !ok)
         NFS_LOG(FILE, "t%lu ReadFile(%08X, %08X, %u, ovl %08X) -> %d read %u%s err %lu", GetCurrentThreadId(),
                 ARG(0), ARG(1), ARG(2), ARG(4), ok, got ? *got : 0, n == READ_LOG_MAX ? " (log cap)" : "",
