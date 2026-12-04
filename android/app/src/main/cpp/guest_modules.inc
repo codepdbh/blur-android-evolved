@@ -164,6 +164,24 @@ void traceGetShaderConstantTable(){
     if(++count<=40)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","SHADER #%u ver %08x tokens %u fnv %08x -> %08x table %08x",count,code?read32(code):0,tokens,h,r,table?read32(table):0);
     ret(r,2);
 }
+// D3DXCompileShader: Blur compiles its Bink YUV->RGB pixel shaders at run
+// time; a failure leaves a null shader and the movies draw from luma alone.
+// Logs the result and the compiler's messages.
+uint32_t liftedCompileShader=0;
+void traceCompileShader(){
+    std::vector<uint32_t> args;for(uint32_t i=0;i<10;++i)args.push_back(arg(i));
+    static uint32_t scratch=0;if(!scratch)scratch=allocate(4);
+    uint32_t errors=args[8]?args[8]:scratch;write32(errors,0);args[8]=errors;
+    uint32_t r=callGuest(liftedCompileShader,args);
+    std::string message;uint32_t buffer=read32(errors);
+    if(buffer){uint32_t vtable=read32(buffer);uint32_t text=callGuest(read32(vtable+12),{buffer}),size=callGuest(read32(vtable+16),{buffer});
+        if(text&&size)message.assign(static_cast<const char*>(ptr(text,size)),std::min<uint32_t>(size,600));}
+    static unsigned count=0;
+    if(++count<=40||int32_t(r)<0)NFS_RUNTIME_LOG(int32_t(r)<0?ANDROID_LOG_ERROR:ANDROID_LOG_INFO,"BLUR","D3DXCompileShader #%u %s %s len=%u -> %08x shader=%08x %s",count,
+        args[4]?guestString(args[4]).c_str():"",args[5]?guestString(args[5]).c_str():"",args[1],r,args[7]?read32(args[7]):0,message.c_str());
+    if(buffer&&!arg(8))callGuest(read32(read32(buffer)+8),{buffer});   // ours: release it
+    ret(r,10);
+}
 // Diagnostic forwarder for Blur's imports from the lifted binkw32: logs the
 // arguments and result of each export (the first calls, then every 200th up to 4000, then every 200000th) and
 // runs the lifted export. One entry serves all of them: the import slot being
@@ -192,6 +210,10 @@ void bindDeferredModuleImports(){
         if(item.dll=="binkw32.dll"){
             uint32_t index=uint32_t(imports.size());tracedImports[index]={va,item.name};
             va=importBase+index*16;imports.push_back({"binkw32.dll!"+item.name+" (trace)",traceForward});
+        }
+        if(item.dll=="d3dx9_42.dll"&&item.name=="D3DXCompileShader"){
+            liftedCompileShader=va;va=importBase+uint32_t(imports.size())*16;
+            imports.push_back({"d3dx9_42.dll!D3DXCompileShader (trace)",traceCompileShader});
         }
         if(item.dll=="d3dx9_42.dll"&&item.name=="D3DXGetShaderConstantTable"){
             liftedGetShaderConstantTable=va;va=importBase+uint32_t(imports.size())*16;

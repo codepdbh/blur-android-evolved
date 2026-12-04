@@ -75,6 +75,34 @@ static void allocate_planes(uint32_t *info) {
             p[2] = w;
         }
 }
+/* Spread of a plane (min/max byte): a chroma plane stuck at 128 means a grey movie. */
+static void plane_range(const uint32_t *info, int frame_set, int plane, int *lo, int *hi) {
+    const uint32_t *p = info + 6 + frame_set * 12 + plane * 3;
+    uint32_t w = plane == 0 ? info[1] : info[3], h = plane == 0 ? info[2] : info[4];
+    *lo = 255; *hi = 0;
+    if (!p[1]) { *lo = *hi = -1; return; }
+    for (uint32_t r = 0; r < h; r++) for (uint32_t c = 0; c < w; c++) {
+        int v = ((const uint8_t *)(uintptr_t)p[1])[r * p[2] + c];
+        if (v < *lo) *lo = v;
+        if (v > *hi) *hi = v;
+    }
+}
+/* BINK_DUMP=<frame>: write that native frame as a BT.601 RGB PPM (bink_frame.ppm). */
+static void dump_frame(const uint32_t *info, int frame_set) {
+    const uint32_t *y = info + 6 + frame_set * 12, *u = y + 3, *v = y + 6;
+    uint32_t w = info[1], h = info[2];
+    FILE *f = fopen("bink_frame.ppm", "wb");
+    if (!f) return;
+    fprintf(f, "P6 %u %u 255 ", w, h);
+    for (uint32_t r = 0; r < h; r++) for (uint32_t c = 0; c < w; c++) {
+        double Y = ((const uint8_t *)(uintptr_t)y[1])[r * y[2] + c] - 16.0;
+        double Cr = ((const uint8_t *)(uintptr_t)u[1])[(r / 2) * u[2] + c / 2] - 128.0;
+        double Cb = ((const uint8_t *)(uintptr_t)v[1])[(r / 2) * v[2] + c / 2] - 128.0;
+        double rgb[3] = { 1.164 * Y + 1.596 * Cr, 1.164 * Y - 0.813 * Cr - 0.391 * Cb, 1.164 * Y + 2.018 * Cb };
+        for (int k = 0; k < 3; k++) fputc(rgb[k] < 0 ? 0 : rgb[k] > 255 ? 255 : (int)rgb[k], f);
+    }
+    fclose(f);
+}
 static void plane_hashes(const uint32_t *info, int frame_set, uint32_t out[3]) {
     for (int plane = 0; plane < 3; plane++) {
         const uint32_t *p = info + 6 + frame_set * 12 + plane * 3;
@@ -134,6 +162,10 @@ int main(int argc, char **argv) {
         if (!same) mismatches++;
         printf("frame %3d  native set %d Y %08X cR %08X cB %08X | lifted set %d Y %08X cR %08X cB %08X %s\n",
                f, nset, nh[0], nh[1], nh[2], lset, lh[0], lh[1], lh[2], same ? "ok" : "DIFF");
+        if (getenv("BINK_DUMP") && atoi(getenv("BINK_DUMP")) == f) dump_frame(ninfo, nset & 1);
+        int rlo, rhi, blo, bhi;
+        plane_range(ninfo, nset & 1, 1, &rlo, &rhi); plane_range(ninfo, nset & 1, 2, &blo, &bhi);
+        printf("           native chroma range cR %d..%d cB %d..%d\n", rlo, rhi, blo, bhi);
         N.next(nb);
         a[0] = lb; lifted(L.next, 1, a);
     }

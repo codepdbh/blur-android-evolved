@@ -210,14 +210,20 @@ void startStallWatch(){
             if(!forced&&(guestPaused.load()||idle<12000||reportedFor==last))continue;
             if(forced)forcedAt=steadyMs();else reportedFor=last;
             NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest %s: no frame for %lld s; guest threads:",forced?"thread report":"stall",static_cast<long long>(idle/1000));
-            if(forced){
+            {
                 // Where the running threads yield over two seconds (400 samples).
                 std::map<uint32_t,std::map<uint32_t,unsigned>> samples;
+                std::map<uint32_t,unsigned> running;   // g_cur_func of whichever thread holds the machine
                 for(int i=0;i<400;++i){
+                    ++running[__atomic_load_n(&g_cur_func,__ATOMIC_RELAXED)];
                     {std::lock_guard<std::mutex> lock(threadTracesMutex);
                      for(auto& [id,trace]:threadTraces)if(!trace->wait.load())++samples[id][trace->func.load()];}
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
+                {std::vector<std::pair<unsigned,uint32_t>> top;for(auto& [f,n]:running)top.push_back({n,f});
+                 std::sort(top.rbegin(),top.rend());std::string text;
+                 for(size_t i=0;i<top.size()&&i<12;++i)text+=" "+hex(top[i].second)+"x"+std::to_string(top[i].first);
+                 NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  machine runs:%s",text.c_str());}
                 for(auto& [id,funcs]:samples){
                     std::vector<std::pair<unsigned,uint32_t>> top;for(auto& [f,n]:funcs)top.push_back({n,f});
                     std::sort(top.rbegin(),top.rend());std::string text;

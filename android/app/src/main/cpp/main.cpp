@@ -397,6 +397,10 @@ static void configureAdapterIdentity(android_app* app){
     auto path=std::filesystem::path(files)/"dxvk.conf";
     if(FILE* out=std::fopen(path.c_str(),"w")){
         std::fputs("d3d9.customVendorId = 10de\nd3d9.customDeviceId = 0091\nd3d9.customDeviceDesc = NVIDIA GeForce 7800 GTX\n",out);
+        // Managed textures drop their system-memory copy once uploaded: on a
+        // 4 GB phone without BC formats (decoded to RGBA) both copies of Blur's
+        // textures got the game killed for memory at the title screen.
+        std::fputs("d3d9.evictManagedOnUnlock = True\n",out);
         std::fclose(out);setenv("DXVK_CONFIG_FILE",path.c_str(),1);
     }else __android_log_print(ANDROID_LOG_WARN,"BLUR","dxvk.conf not written: shadow detail stays unavailable");
 }
