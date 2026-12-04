@@ -183,6 +183,7 @@ struct GuestThreadTrace {
 };
 std::mutex threadTracesMutex;
 std::map<uint32_t,std::shared_ptr<GuestThreadTrace>> threadTraces;
+std::string mutexOwnerText(uint32_t handle);  // guest_threads.inc
 thread_local std::shared_ptr<GuestThreadTrace> threadTrace;
 GuestThreadTrace& currentTrace(){
     if(!threadTrace){threadTrace=std::make_shared<GuestThreadTrace>();std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces[guestThreadId]=threadTrace;}
@@ -209,6 +210,21 @@ void startStallWatch(){
             if(!forced&&(guestPaused.load()||idle<12000||reportedFor==last))continue;
             if(forced)forcedAt=steadyMs();else reportedFor=last;
             NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest %s: no frame for %lld s; guest threads:",forced?"thread report":"stall",static_cast<long long>(idle/1000));
+            if(forced){
+                // Where the running threads yield over two seconds (400 samples).
+                std::map<uint32_t,std::map<uint32_t,unsigned>> samples;
+                for(int i=0;i<400;++i){
+                    {std::lock_guard<std::mutex> lock(threadTracesMutex);
+                     for(auto& [id,trace]:threadTraces)if(!trace->wait.load())++samples[id][trace->func.load()];}
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                for(auto& [id,funcs]:samples){
+                    std::vector<std::pair<unsigned,uint32_t>> top;for(auto& [f,n]:funcs)top.push_back({n,f});
+                    std::sort(top.rbegin(),top.rend());std::string text;
+                    for(size_t i=0;i<top.size()&&i<8;++i)text+=" "+hex(top[i].second)+"x"+std::to_string(top[i].first);
+                    NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u yields at:%s",id,text.c_str());
+                }
+            }
             std::lock_guard<std::mutex> lock(threadTracesMutex);
             for(auto& [id,trace]:threadTraces){
                 const char* wait=trace->wait.load();uint32_t handle=trace->handle.load();
@@ -216,6 +232,7 @@ void startStallWatch(){
                 // Read-only peeks at guest memory from this host thread: stable while the guest is stuck.
                 if(wait&&!std::strcmp(wait,"EnterCriticalSection")&&memory&&memory->readable(handle,24))
                     detail=" (owner thread "+std::to_string(read32(handle+12))+", count "+std::to_string(read32(handle+8))+")";
+                if(wait&&std::strstr(wait,"(mutex)"))detail=mutexOwnerText(handle);
                 for(auto& slot:trace->held)if(uint32_t cs=slot.load())held+=" "+hex(cs);
                 uint32_t esp=trace->esp.load();
                 for(unsigned i=0,found=0;memory&&i<256&&found<10;++i){
@@ -946,7 +963,8 @@ void setGuestFrameLimit(unsigned framesPerSecond){
     nfs_widescreen_set_frame_rate(frameLimit.load()?frameLimit.load():120);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Android frame limit %u FPS (0 means uncapped)",frameLimit.load());
 }
-void setGuestKey(unsigned scan,bool down){if(scan>=256)return;std::lock_guard<std::mutex> lock(inputMutex);if(bool(inputKeys[scan])==down)return;inputKeys[scan]=down?0x80:0;recordInputKey(scan,down);enqueueGuestKey(scan,down);}
+void setGuestKey(unsigned scan,bool down){if(scan>=256)return;std::lock_guard<std::mutex> lock(inputMutex);if(bool(inputKeys[scan])==down)return;
+    {static unsigned logged=0;if(++logged<=64)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Key scan=%02x %s",scan,down?"down":"up");}inputKeys[scan]=down?0x80:0;recordInputKey(scan,down);enqueueGuestKey(scan,down);}
 void clearGuestInput(){std::lock_guard<std::mutex> lock(inputMutex);for(unsigned scan=0;scan<256;++scan)if(inputKeys[scan]){recordInputKey(scan,false);enqueueGuestKey(scan,false);}inputKeys.fill(0);inputMouseButtons.fill(0);inputMouseX=inputMouseY=inputMouseZ=0;touchButtons.clear();touchMoved=false;}
 void setGuestPointer(float x,float y,int phase){
     guestPointerX=std::clamp(x,0.f,1.f);guestPointerY=std::clamp(y,0.f,1.f);

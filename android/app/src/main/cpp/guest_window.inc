@@ -96,6 +96,11 @@ struct GuestMessage {uint32_t hwnd,message,wparam,lparam,time;int32_t x=0,y=0;};
 std::mutex messageMutex;
 std::deque<GuestMessage> windowMessages;
 uint32_t messageTime(){return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+struct RawKeyboardInput{uint16_t makeCode,flags,vkey;uint32_t message;};
+constexpr uint32_t rawInputHandleBase=0x0ad00000u,rawInputSlots=256;
+std::array<RawKeyboardInput,rawInputSlots> rawInputs{};
+uint32_t rawInputNext=0;
+uint32_t rawKeyboardTarget=0;   // 0: not registered; UINT32_MAX: focus window
 void enqueueGuestKey(unsigned scan,bool down){
     uint32_t key=0;
     switch(scan){case 1:key=0x1b;break;case 0xe:key=8;break;case 0x1c:key=13;break;case 0xf:key=9;break;case 0x39:key=32;break;case 0x2a:key=16;break;case 0x1d:key=17;break;case 0x38:key=18;break;
@@ -105,6 +110,13 @@ void enqueueGuestKey(unsigned scan,bool down){
             if(scan>=2&&scan<=0xb)key=scan==0xb?'0':'1'+scan-2;break;}}
     if(!key)return;uint32_t flags=1|((scan&0x7f)<<16)|((scan&0x80)?1u<<24:0)|(!down?0xc0000000u:0);
     std::lock_guard<std::mutex> lock(messageMutex);windowMessages.push_back({0,down?0x100u:0x101u,key,flags,messageTime()});
+    // Raw input: once the game registers the keyboard (usage page 1, usage 6)
+    // every key also arrives as WM_INPUT; GetRawInputData reads it by handle.
+    if(rawKeyboardTarget){
+        uint32_t handle=rawInputHandleBase+(rawInputNext++&(rawInputSlots-1))*4;
+        rawInputs[(handle-rawInputHandleBase)/4]={uint16_t(scan&0x7f),uint16_t((down?0:1)|((scan&0x80)?2:0)),uint16_t(key),down?0x100u:0x101u};
+        windowMessages.push_back({rawKeyboardTarget==UINT32_MAX?0u:rawKeyboardTarget,0xffu,0u,handle,messageTime()});
+    }
 }
 // Android text entry: the game's window procedure reads typed text from WM_CHAR
 // (wParam is the character as-is, 8 = backspace), so post the characters directly.
@@ -139,7 +151,7 @@ void releaseCapture(){captureWindow=0;ret(1,0);}
 bool takeWindowMessage(uint32_t output,uint32_t handle,uint32_t minimum,uint32_t maximum,bool remove){
     std::lock_guard<std::mutex> lock(messageMutex);
     for(auto it=windowMessages.begin();it!=windowMessages.end();++it){
-        GuestMessage value=*it;if(!value.hwnd&&((value.message>=0x100&&value.message<=0x109)||(value.message>=0x200&&value.message<=0x20d)))value.hwnd=activeWindow;
+        GuestMessage value=*it;if(!value.hwnd&&(value.message==0xff||(value.message>=0x100&&value.message<=0x109)||(value.message>=0x200&&value.message<=0x20d)))value.hwnd=activeWindow;
         if(value.message>=0x200&&value.message<=0x20d&&value.lparam==pointerPending){
             auto point=pointerInWindow();value.lparam=uint32_t(point.first&0xffff)|uint32_t(point.second&0xffff)<<16;
             if(auto window=windows.find(value.hwnd);window!=windows.end()){value.x=window->second.x+point.first;value.y=window->second.y+point.second;}

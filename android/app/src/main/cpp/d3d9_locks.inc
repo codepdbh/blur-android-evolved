@@ -1,5 +1,6 @@
 struct ResourceLock {void* native;uint32_t guest,size,pitch,rowBytes,rows,flags;CompressedView compressed{};RECT rectangle{};uint32_t nativePitch{};bool mirrored=false;};
 std::map<uint64_t,ResourceLock> resourceLocks;
+std::set<uint64_t> planeLocks;   // single-channel texture levels (movie planes), for the unlock log
 uint64_t lockKey(uint32_t object,uint32_t subresource){return (uint64_t(object)<<32)|subresource;}
 uint32_t rowBytes(D3DFORMAT format,uint32_t width){
     switch(format){
@@ -47,7 +48,12 @@ HRESULT lockPixels(uint32_t address,uint32_t subresource,const D3DSURFACE_DESC& 
 }
 void copyLockBack(uint32_t address,uint32_t subresource){
     auto lock=resourceLocks.find(lockKey(address,subresource));if(lock==resourceLocks.end())throw std::runtime_error("D3D9 unlock without guest lock");
-    auto& data=lock->second;if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row)
+    auto& data=lock->second;
+    {static unsigned logged=0;if(planeLocks.count(lockKey(address,subresource))&&logged<60){static std::map<uint64_t,uint32_t> lastHash;
+        // first bytes of each row of single-channel locks: does Bink write anything?
+        uint32_t h=2166136261u,nonzero=0;const uint8_t* g=static_cast<const uint8_t*>(pointer(data.guest));
+        for(uint32_t r=0;r<data.rows;++r)for(uint32_t i=0;i<data.rowBytes;++i){uint8_t b=g[r*data.pitch+i];h=(h^b)*16777619u;nonzero+=b!=0;}
+        auto& previous=lastHash[lockKey(address,subresource)];if(previous!=h){previous=h;++logged;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Unlock %08x sub=%u %ux%u fnv=%08x nonzero=%u flags=%x",address,subresource,data.rowBytes,data.rows,h,nonzero,data.flags);}}}if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row)
         if(!data.compressed.texture)std::memcpy(static_cast<uint8_t*>(data.native)+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
     if(data.compressed.texture&&!(data.flags&D3DLOCK_READONLY)){
         auto& texture=*data.compressed.texture;auto& raw=texture.bytes(data.compressed.face,data.compressed.level);
@@ -65,6 +71,10 @@ HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* 
     if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
+    // Movie planes (Bink frame buffers are single-channel textures): which ones are locked, how.
+    if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8)planeLocks.insert(lockKey(address,level));
+    if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8){static unsigned logged=0;if(++logged<=24)
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Plane lock tex=%08x level=%u %ux%u fmt=%u pool=%u usage=%x flags=%x",address,level,desc.Width,desc.Height,desc.Format,desc.Pool,desc.Usage,flags);}
     return lockPixels(address,level,desc,lock,rect,flags,output);
 }
 // Volume textures (3D LUTs and the like): the guest gets a buffer with the

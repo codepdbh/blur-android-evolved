@@ -34,6 +34,11 @@ void createMutex(){
     if(!value){value=std::make_shared<GuestMutex>();if(arg(1)){value->owner=guestThreadId;value->depth=1;}if(!name.empty())namedMutexes[name]=value;}
     uint32_t handle=nextMutexHandle++;mutexHandles.emplace(handle,value);ret(handle,3);
 }
+// Thread report detail; read from the watcher thread while the guest is stuck.
+std::string mutexOwnerText(uint32_t handle){
+    auto value=mutexHandles.find(handle);if(value==mutexHandles.end())return " (unknown mutex)";
+    return " (owner thread "+std::to_string(value->second->owner)+", depth "+std::to_string(value->second->depth)+")";
+}
 void releaseMutex(){
     auto value=mutexHandles.find(arg(0));if(value==mutexHandles.end()){lastError=6;ret(0,1);return;}
     if(value->second->owner!=guestThreadId){lastError=288;ret(0,1);return;}

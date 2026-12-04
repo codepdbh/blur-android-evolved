@@ -1,5 +1,6 @@
 #include "d3d9_bridge.h"
 #include "runtime_log.h"
+#include <set>
 #include "dxt_shadow.h"
 #include "vertex_formats.h"
 #include <d3d9.h>

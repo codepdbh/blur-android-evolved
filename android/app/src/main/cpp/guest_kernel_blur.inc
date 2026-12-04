@@ -207,7 +207,9 @@ void lstrcmpA(){auto a=guestString(arg(0)),b=guestString(arg(1));int r=std::strc
 // ---- threads / sync ----
 // LONG InterlockedExchangeAdd(target, value): guest threads run one at a time.
 void interlockedExchangeAdd(){uint32_t target=arg(0),old=read32(target);write32(target,old+arg(1));ret(old,2);}
-void switchToThread(){checkGuestProgress();yieldGuestMachine(0);ret(1,0);}
+// SwitchToThread: Blur's time-critical sound thread spins on it while idle; one
+// millisecond off the machine lets the loading threads run (its ring is 340 ms).
+void switchToThread(){checkGuestProgress();yieldGuestMachine(1);ret(1,0);}
 // HANDLE OpenMutexA/OpenEventA(access, inherit, name): a fresh machine has no
 // such named object from another process.
 void openNamedNone(){lastError=2;ret(0,3);}

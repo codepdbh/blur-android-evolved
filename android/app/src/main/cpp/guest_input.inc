@@ -389,10 +389,10 @@ void inputDispatch(){
          if(kind==4){object.lastValues.clear();for(auto& item:object.format)object.lastValues.push_back(padItemValue(object,item));++inputPadAcquired;
              NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Gamepad acquired by the game: %zu objects",object.format.size());}}
         object.acquired=true;ret(0,1);return;
-    case 8:{if(kind==3){static unsigned logged=0;if(++logged<=10)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Mouse Unacquire from %08x",g_cur_func);}
+    case 8:{if(kind==3||kind==2){static unsigned logged=0;if(++logged<=20)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","%s Unacquire from %08x",kind==2?"Keyboard":"Mouse",g_cur_func);}
         bool previous=object.acquired;object.acquired=false;if(previous&&kind==4)--inputPadAcquired;ret(previous?0:1,1);return;}
     case 9:{if(!object.acquired||arg(1)!=object.size||!arg(2)){
-            if(kind==3){static unsigned logged=0;if(++logged<=10||logged%600==0)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Mouse GetDeviceState refused: acquired=%d size=%u want=%u (%u)",int(object.acquired),arg(1),object.size,logged);}
+            if(kind==3||kind==2){static unsigned logged=0;if(++logged<=10||logged%600==0)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","%s GetDeviceState refused: acquired=%d size=%u want=%u from=%08x (%u)",kind==2?"Keyboard":"Mouse",int(object.acquired),arg(1),object.size,g_cur_func,logged);}
             ret(!object.acquired?diNotAcquired:diInvalid,3);return;}
         std::lock_guard<std::mutex> lock(inputMutex);std::memset(ptr(arg(2),object.size),0,object.size);
         if(kind==2&&g_cur_func>=imageBase&&g_cur_func<imageBase+imageSize){

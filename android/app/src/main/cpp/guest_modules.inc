@@ -164,12 +164,35 @@ void traceGetShaderConstantTable(){
     if(++count<=40)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","SHADER #%u ver %08x tokens %u fnv %08x -> %08x table %08x",count,code?read32(code):0,tokens,h,r,table?read32(table):0);
     ret(r,2);
 }
+// Diagnostic forwarder for Blur's imports from the lifted binkw32: logs the
+// arguments and result of each export (the first calls, then every 200th) and
+// runs the lifted export. One entry serves all of them: the import slot being
+// called (lastImport) names the target; stdcall "_Name@N" gives the argument count.
+std::map<uint32_t,std::pair<uint32_t,std::string>> tracedImports;   // import index -> lifted VA, name
+void traceForward(){
+    uint32_t index=(lastImport-importBase)/16;auto found=tracedImports.find(index);
+    if(found==tracedImports.end())throw GuestStop("trace forward without target");
+    const auto& [target,name]=found->second;
+    auto at=name.rfind('@');uint32_t argc=at==std::string::npos?0:uint32_t(std::stoul(name.substr(at+1)))/4;
+    std::vector<uint32_t> args;for(uint32_t i=0;i<argc;++i)args.push_back(arg(i));
+    uint32_t result=callGuest(target,args);
+    static std::map<std::string,unsigned> calls;unsigned n=++calls[name];
+    if(n<=6||n%200==0){
+        std::string text;for(uint32_t v:args)text+=" "+hex(v);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","BINK %s #%u (%s ) -> %08x",name.c_str(),n,text.c_str(),result);
+    }
+    ret(result,argc);
+}
 void bindDeferredModuleImports(){
     for(size_t i=0;i<deferredModuleImports.size();++i){
         auto item=deferredModuleImports[i];   // loading may append to the list
         uint32_t handle=loadGuestModule(item.dll),va=0;
         if(!handle)throw GuestStop(item.dll+" is required: copy it into the blur folder (DirectX runtime, from Windows/SysWOW64)");
         if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name);
+        if(item.dll=="binkw32.dll"){
+            uint32_t index=uint32_t(imports.size());tracedImports[index]={va,item.name};
+            va=importBase+index*16;imports.push_back({"binkw32.dll!"+item.name+" (trace)",traceForward});
+        }
         if(item.dll=="d3dx9_42.dll"&&item.name=="D3DXGetShaderConstantTable"){
             liftedGetShaderConstantTable=va;va=importBase+uint32_t(imports.size())*16;
             imports.push_back({"d3dx9_42.dll!D3DXGetShaderConstantTable (trace)",traceGetShaderConstantTable});

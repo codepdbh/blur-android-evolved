@@ -69,8 +69,38 @@ void userObjectInformationW(){
     ret(1,5);
 }
 void findWindowNone(){ret(0,2);}                  // FindWindowA: no other instance's window
-void registerRawInputDevices(){ret(1,3);}         // input reaches the game through DirectInput/XInput
-void rawInputDataNone(){ret(0xffffffffu,5);}       // GetRawInputData: no WM_INPUT is ever posted
+// BOOL RegisterRawInputDevices(RAWINPUTDEVICE* devices, count, size): only the
+// keyboard (usage page 1, usage 6) has a source on Android; it is delivered as
+// WM_INPUT to the target window (or the focus window when none is given).
+void registerRawInputDevices(){
+    uint32_t devices=arg(0),count=arg(1),size=arg(2);
+    if(size!=12||!count||!devices){lastError=87;ret(0,3);return;}
+    std::lock_guard<std::mutex> lock(messageMutex);
+    for(uint32_t i=0;i<count;++i){uint32_t d=devices+i*12;
+        uint16_t page=uint16_t(read32(d)),usage=uint16_t(read32(d)>>16);uint32_t flags=read32(d+4),target=read32(d+8);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","RegisterRawInputDevices page=%u usage=%u flags=%x target=%08x",page,usage,flags,target);
+        if(page==1&&usage==6)rawKeyboardTarget=(flags&1)?0:(target?target:UINT32_MAX);  // RIDEV_REMOVE
+    }
+    ret(1,3);
+}
+// UINT GetRawInputData(HRAWINPUT, command, data, size*, headerSize): RID_INPUT
+// (0x10000003) or RID_HEADER (0x10000005) of a keyboard event posted above.
+void rawInputData(){
+    uint32_t handle=arg(0),command=arg(1),data=arg(2),size=arg(3),header=arg(4);
+    if(header!=16||!size||(command!=0x10000003&&command!=0x10000005)||handle<rawInputHandleBase||handle>=rawInputHandleBase+rawInputSlots*4||(handle&3)){
+        lastError=87;ret(0xffffffffu,5);return;}
+    uint32_t need=command==0x10000003?32:16;
+    if(!data){write32(size,need);ret(0,5);return;}
+    if(read32(size)<need){lastError=122;ret(0xffffffffu,5);return;}
+    RawKeyboardInput input;{std::lock_guard<std::mutex> lock(messageMutex);input=rawInputs[(handle-rawInputHandleBase)/4];}
+    write32(data,1);write32(data+4,32);write32(data+8,0x0ad0beefu);write32(data+12,0);   // RIM_TYPEKEYBOARD, size, hDevice, wParam
+    if(need==32){
+        auto* k=static_cast<uint8_t*>(ptr(data+16,16));std::memset(k,0,16);
+        std::memcpy(k,&input.makeCode,2);std::memcpy(k+2,&input.flags,2);std::memcpy(k+6,&input.vkey,2);std::memcpy(k+8,&input.message,4);
+    }
+    static unsigned logged=0;if(++logged<=12)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","GetRawInputData make=%02x flags=%u vk=%02x from=%08x",input.makeCode,input.flags,input.vkey,g_cur_func);
+    ret(need,5);
+}
 void clipCursor(){ret(1,1);}
 void clientToScreen(){ret(1,2);}                   // the client area is the whole screen at 0,0
 void screenToClient(){ret(1,2);}
@@ -90,7 +120,7 @@ const std::map<std::string,recomp_func_t> blurUser32Functions={
     {"ChangeDisplaySettingsA",changeDisplaySettingsA},{"SystemParametersInfoA",systemParametersInfoA},
     {"GetKeyboardLayoutNameA",getKeyboardLayoutNameA},{"GetProcessWindowStation",processWindowStation},
     {"GetUserObjectInformationW",userObjectInformationW},{"FindWindowA",findWindowNone},
-    {"RegisterRawInputDevices",registerRawInputDevices},{"GetRawInputData",rawInputDataNone},
+    {"RegisterRawInputDevices",registerRawInputDevices},{"GetRawInputData",rawInputData},
     {"ClipCursor",clipCursor},{"ClientToScreen",clientToScreen},{"ScreenToClient",screenToClient},
     {"EnableWindow",enableWindow},{"GetDlgItem",dlgItemNone},{"GetDC",getDcToken},{"ReleaseDC",releaseDc},
     {"IsWindowVisible",isWindowVisible},{"GetWindowThreadProcessId",windowThreadProcessId},
