@@ -165,7 +165,7 @@ void traceGetShaderConstantTable(){
     ret(r,2);
 }
 // Diagnostic forwarder for Blur's imports from the lifted binkw32: logs the
-// arguments and result of each export (the first calls, then every 200th) and
+// arguments and result of each export (the first calls, then every 200th up to 4000, then every 200000th) and
 // runs the lifted export. One entry serves all of them: the import slot being
 // called (lastImport) names the target; stdcall "_Name@N" gives the argument count.
 std::map<uint32_t,std::pair<uint32_t,std::string>> tracedImports;   // import index -> lifted VA, name
@@ -177,7 +177,7 @@ void traceForward(){
     std::vector<uint32_t> args;for(uint32_t i=0;i<argc;++i)args.push_back(arg(i));
     uint32_t result=callGuest(target,args);
     static std::map<std::string,unsigned> calls;unsigned n=++calls[name];
-    if(n<=6||n%200==0){
+    if(n<=6||(n<=4000&&n%200==0)||n%200000==0){
         std::string text;for(uint32_t v:args)text+=" "+hex(v);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","BINK %s #%u (%s ) -> %08x",name.c_str(),n,text.c_str(),result);
     }

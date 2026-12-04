@@ -22,7 +22,16 @@ struct GuestEvent {bool manual,signaled;};
 std::map<uint32_t,std::shared_ptr<GuestEvent>> eventHandles;
 std::map<std::string,std::weak_ptr<GuestEvent>> namedEvents;
 uint32_t nextEventHandle=0xf0040000;
-struct GuestMutex {uint32_t owner=0,depth=0;bool abandoned=false;};
+struct GuestMutex {uint32_t owner=0,depth=0;bool abandoned=false;std::string site;};
+// Return addresses into Blur.exe on the guest stack: where a mutex was taken (thread report).
+std::string guestCallSites(){
+    std::string text;
+    for(unsigned i=0,found=0;i<48&&found<6;++i){
+        if(!memory->readable(g_esp+i*4,4))break;uint32_t value=read32(g_esp+i*4);
+        if(value>=0x401000u&&value<0x88F2A5u&&recomp_lookup(value)==nullptr){text+=" "+hex(value);++found;}
+    }
+    return text;
+}
 std::map<uint32_t,std::shared_ptr<GuestMutex>> mutexHandles;
 std::map<std::string,std::weak_ptr<GuestMutex>> namedMutexes;
 uint32_t nextMutexHandle=0xf0080000;
@@ -37,11 +46,12 @@ void createMutex(){
 // Thread report detail; read from the watcher thread while the guest is stuck.
 std::string mutexOwnerText(uint32_t handle){
     auto value=mutexHandles.find(handle);if(value==mutexHandles.end())return " (unknown mutex)";
-    return " (owner thread "+std::to_string(value->second->owner)+", depth "+std::to_string(value->second->depth)+")";
+    return " (owner thread "+std::to_string(value->second->owner)+", depth "+std::to_string(value->second->depth)+", taken at"+value->second->site+")";
 }
 void releaseMutex(){
     auto value=mutexHandles.find(arg(0));if(value==mutexHandles.end()){lastError=6;ret(0,1);return;}
-    if(value->second->owner!=guestThreadId){lastError=288;ret(0,1);return;}
+    if(value->second->owner!=guestThreadId){static unsigned logged=0;if(++logged<=20)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","ReleaseMutex %08x by thread %u, owner %u depth %u:%s",arg(0),guestThreadId,value->second->owner,value->second->depth,guestCallSites().c_str());
+        lastError=288;ret(0,1);return;}
     if(!--value->second->depth)value->second->owner=0;ret(1,1);
 }
 // Semaphores and waitable timers (Most Wanted's streaming and frame pacing).
@@ -186,7 +196,7 @@ void waitThread(){
     if(mutexFound!=mutexHandles.end()){
         auto value=mutexFound->second;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
         while(value->owner&&value->owner!=guestThreadId){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();yieldGuestMachine(1);}
-        value->owner=guestThreadId;++value->depth;bool abandoned=value->abandoned;value->abandoned=false;ret(abandoned?128:0,2);return;
+        value->owner=guestThreadId;if(!value->depth++)value->site=guestCallSites();bool abandoned=value->abandoned;value->abandoned=false;ret(abandoned?128:0,2);return;
     }
     if(auto semaphore=semaphoreHandles.find(handle);semaphore!=semaphoreHandles.end()){
         auto value=semaphore->second;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
@@ -215,7 +225,7 @@ WaitableState waitableState(uint32_t handle){
 }
 bool acquireWaitable(uint32_t handle){  // true when an abandoned mutex was taken
     if(auto mutex=mutexHandles.find(handle);mutex!=mutexHandles.end()){
-        auto& value=*mutex->second;value.owner=guestThreadId;++value.depth;bool abandoned=value.abandoned;value.abandoned=false;return abandoned;
+        auto& value=*mutex->second;value.owner=guestThreadId;if(!value.depth++)value.site=guestCallSites();bool abandoned=value.abandoned;value.abandoned=false;return abandoned;
     }
     if(auto semaphore=semaphoreHandles.find(handle);semaphore!=semaphoreHandles.end()){--semaphore->second->count;return false;}
     if(auto event=eventHandles.find(handle);event!=eventHandles.end()&&!event->second->manual)event->second->signaled=false;

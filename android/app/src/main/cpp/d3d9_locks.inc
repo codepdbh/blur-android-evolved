@@ -67,6 +67,50 @@ void copyLockBack(uint32_t address,uint32_t subresource){
     }
 }
 void releaseLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.find(lockKey(address,subresource));if(lock!=resourceLocks.end()){if(!lock->second.mirrored)freeGuest(lock->second.guest);resourceLocks.erase(lock);}}
+// System-memory texture levels keep one guest copy for their lifetime, so a
+// pointer from LockRect stays valid after UnlockRect, as it does on Windows.
+// Blur locks its movie planes, hands the pointers to BinkRegisterFrameBuffers,
+// unlocks, and Bink decodes into them later; the copy reaches the native
+// texture at every unlock and again before UpdateTexture reads it.
+struct TextureMirror {uint32_t guest,pitch,rowBytes,rows;};
+std::map<uint64_t,TextureMirror> textureMirrors;
+void dropTextureMirrors(uint32_t address){   // 0: all of them
+    for(auto it=textureMirrors.begin();it!=textureMirrors.end();){
+        if(address&&uint32_t(it->first>>32)!=address){++it;continue;}
+        freeGuest(it->second.guest);it=textureMirrors.erase(it);
+    }
+}
+void syncTextureMirrors(uint32_t address){
+    auto it=textureMirrors.lower_bound(lockKey(address,0));
+    if(it==textureMirrors.end()||uint32_t(it->first>>32)!=address)return;
+    auto texture=nativeObject<IDirect3DTexture9>(address);
+    for(;it!=textureMirrors.end()&&uint32_t(it->first>>32)==address;++it){
+        uint32_t level=uint32_t(it->first);if(resourceLocks.count(it->first))continue;
+        D3DLOCKED_RECT native{};if(FAILED(texture->LockRect(level,&native,nullptr,0)))continue;
+        const auto& mirror=it->second;
+        for(uint32_t row=0;row<mirror.rows;++row)
+            std::memcpy(static_cast<uint8_t*>(native.pBits)+size_t(row)*native.Pitch,static_cast<const uint8_t*>(pointer(mirror.guest))+size_t(row)*mirror.pitch,mirror.rowBytes);
+        texture->UnlockRect(level);
+    }
+}
+HRESULT lockMirroredLevel(uint32_t address,uint32_t level,const D3DSURFACE_DESC& desc,const D3DLOCKED_RECT& native,const RECT* rect,uint32_t flags,uint32_t output){
+    uint32_t rows=blockCompressed(desc.Format)?(desc.Height+3)/4:desc.Height,bytes=rowBytes(desc.Format,desc.Width);
+    if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<bytes||!rows)throw std::runtime_error("Invalid D3D9 lock pitch");
+    auto found=textureMirrors.find(lockKey(address,level));
+    if(found==textureMirrors.end()){
+        uint64_t size=uint64_t(native.Pitch)*rows;if(size>0x7fffffff)throw std::runtime_error("D3D9 lock allocation too large");
+        uint32_t guest=allocateGuest(uint32_t(size));std::memset(pointer(guest),0,size_t(size));
+        found=textureMirrors.emplace(lockKey(address,level),TextureMirror{guest,uint32_t(native.Pitch),bytes,rows}).first;
+    }
+    const auto& mirror=found->second;
+    if(mirror.pitch!=static_cast<uint32_t>(native.Pitch))throw std::runtime_error("System-memory texture pitch changed between locks");
+    uint32_t top=rect?uint32_t(rect->top):0,left=rect?uint32_t(rect->left):0,lockRows=rect?uint32_t(rect->bottom-rect->top):rows;
+    uint32_t offset=(blockCompressed(desc.Format)?top/4:top)*mirror.pitch+(rect?rowBytes(desc.Format,left):0);
+    if(blockCompressed(desc.Format))lockRows=(lockRows+3)/4;
+    uint32_t lockBytes=rect?rowBytes(desc.Format,uint32_t(rect->right-rect->left)):bytes;
+    resourceLocks.emplace(lockKey(address,level),ResourceLock{native.pBits,mirror.guest+offset,mirror.pitch*lockRows,mirror.pitch,lockBytes,lockRows,flags,{},{},0,true});
+    write(output,mirror.pitch);write(output+4,mirror.guest+offset);return D3D_OK;
+}
 HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
@@ -75,6 +119,7 @@ HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* 
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8)planeLocks.insert(lockKey(address,level));
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8){static unsigned logged=0;if(++logged<=24)
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Plane lock tex=%08x level=%u %ux%u fmt=%u pool=%u usage=%x flags=%x",address,level,desc.Width,desc.Height,desc.Format,desc.Pool,desc.Usage,flags);}
+    if(desc.Pool==D3DPOOL_SYSTEMMEM&&!compressionView(address).texture)return lockMirroredLevel(address,level,desc,lock,rect,flags,output);
     return lockPixels(address,level,desc,lock,rect,flags,output);
 }
 // Volume textures (3D LUTs and the like): the guest gets a buffer with the
