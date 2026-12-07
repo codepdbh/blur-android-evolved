@@ -203,6 +203,9 @@ public final class LauncherActivity extends Activity {
         if (exe && !paks) addCheck(tr("Faltan cache/root.pak o cache/gamedata.pak"), false, true);
         boolean d3dx = allowed && new File(root, "d3dx9_42.dll").isFile();
         addCheck(d3dx ? "d3dx9_42.dll" : tr("Falta d3dx9_42.dll (Windows/SysWOW64)"), d3dx, true);
+        // D3DXCompileShader loads it for the movie shaders; the game runs without it.
+        boolean compiler = allowed && new File(root, "D3DCompiler_42.dll").isFile();
+        addCheck(compiler ? "D3DCompiler_42.dll" : tr("Falta D3DCompiler_42.dll (Windows/SysWOW64): videos sin color"), compiler, false);
         boolean ready = exe && paks && d3dx && missing.length() == 0;
         if (allowed && !root.isDirectory()) root.mkdirs();  // Show the player where the files go.
         String nested = allowed && !exe ? nestedGameFolder(root) : null;

@@ -95,10 +95,6 @@ void syncTextureMirrors(uint32_t address){
         uint32_t level=uint32_t(it->first);if(resourceLocks.count(it->first)||it->second.stale)continue;   // stale: the native level is newer
         D3DLOCKED_RECT native{};if(FAILED(texture->LockRect(level,&native,nullptr,0)))continue;
         const auto& mirror=it->second;
-        {static unsigned calls=0;if(planeLocks.count(it->first)&&(++calls<=48||calls%600==0)){
-            const uint8_t* g=static_cast<const uint8_t*>(pointer(mirror.guest));int lo=255,hi=0;
-            for(uint32_t row=0;row<mirror.rows;row+=7)for(uint32_t i=0;i<mirror.rowBytes;i+=5){int v=g[size_t(row)*mirror.pitch+i];lo=v<lo?v:lo;hi=v>hi?v:hi;}
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Plane sync #%u tex=%08x %ux%u range %d..%d guest=%08x",calls,address,mirror.rowBytes,mirror.rows,lo,hi,mirror.guest);}}
         for(uint32_t row=0;row<mirror.rows;++row)
             std::memcpy(static_cast<uint8_t*>(native.pBits)+size_t(row)*native.Pitch,static_cast<const uint8_t*>(pointer(mirror.guest))+size_t(row)*mirror.pitch,mirror.rowBytes);
         texture->UnlockRect(level);
@@ -202,47 +198,6 @@ template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t of
     uint32_t temporary=allocateGuest(size);
     if(!(flags&D3DLOCK_DISCARD))std::memcpy(pointer(temporary),native,size);
     resourceLocks.emplace(lockKey(address,0),ResourceLock{native,temporary,size,size,size,1,flags});write(output,temporary);return D3D_OK;
-}
-// Diagnostic: the first draws that sample movie planes (L8 textures in the
-// default pool) write their shaders, constants and vertices to files/ so they
-// can be disassembled on a PC. Movies show without colour on Adreno.
-void movieDrawProbe(IDirect3DDevice9* device,const void* vertices,uint32_t stride){
-    static unsigned dumped=0;if(dumped>=3)return;
-    bool movie=false;std::string stages;
-    for(DWORD stage=0;stage<8;++stage){
-        IDirect3DBaseTexture9* base=nullptr;if(FAILED(device->GetTexture(stage,&base))||!base)continue;
-        D3DSURFACE_DESC desc{};IDirect3DTexture9* texture=nullptr;
-        if(SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9),reinterpret_cast<void**>(&texture)))&&texture){
-            texture->GetLevelDesc(0,&desc);texture->Release();
-            if(desc.Format==D3DFMT_L8&&desc.Pool==D3DPOOL_DEFAULT)movie=true;
-            char line[160];DWORD addressU=0,minFilter=0;device->GetSamplerState(stage,D3DSAMP_ADDRESSU,&addressU);device->GetSamplerState(stage,D3DSAMP_MINFILTER,&minFilter);
-            std::snprintf(line,sizeof line," s%u:%ux%u fmt=%u pool=%u addr=%u min=%u",unsigned(stage),desc.Width,desc.Height,unsigned(desc.Format),unsigned(desc.Pool),unsigned(addressU),unsigned(minFilter));stages+=line;
-        }
-        base->Release();
-    }
-    if(!movie)return;
-    {char site[16];for(unsigned i=0,found=0;i<96&&found<10;++i){uint32_t value=0;std::memcpy(&value,pointer(g_esp+i*4),4);   // Blur.exe return addresses
-        if(value>=0x401000u&&value<0x88F2A5u){std::snprintf(site,sizeof site," @%08x",value);stages+=site;++found;}}}
-    ++dumped;
-    {std::string calls;char item[48];for(uint32_t i=0;i<48;++i){const auto& c=deviceCallRing[(deviceCallNext+i)%48];std::snprintf(item,sizeof item," %u(%x,%x,%x)",c.method,c.a1,c.a2,c.a3);calls+=item;}
-     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Movie draw %u device calls:%s",dumped+0,calls.c_str());}
-    std::string path="/storage/emulated/0/Android/data/com.androidevolved.blur/files/movie_draw_"+std::to_string(dumped)+".bin";
-    FILE* out=std::fopen(path.c_str(),"wb");if(!out)return;
-    auto section=[&](const char* tag,const void* data,uint32_t size){std::fwrite(tag,1,4,out);std::fwrite(&size,4,1,out);if(size)std::fwrite(data,1,size,out);};
-    IDirect3DPixelShader9* ps=nullptr;IDirect3DVertexShader9* vs=nullptr;device->GetPixelShader(&ps);device->GetVertexShader(&vs);
-    std::vector<uint8_t> bytes;UINT size=0;
-    if(ps){ps->GetFunction(nullptr,&size);bytes.resize(size);ps->GetFunction(bytes.data(),&size);section("PSHD",bytes.data(),size);ps->Release();}
-    if(vs){size=0;vs->GetFunction(nullptr,&size);bytes.resize(size);vs->GetFunction(bytes.data(),&size);section("VSHD",bytes.data(),size);vs->Release();}
-    float constants[32*4]{};device->GetPixelShaderConstantF(0,constants,32);section("PSC0",constants,sizeof constants);
-    float vconstants[32*4]{};device->GetVertexShaderConstantF(0,vconstants,32);section("VSC0",vconstants,sizeof vconstants);
-    DWORD fvf=0;device->GetFVF(&fvf);section("FVF_",&fvf,4);
-    IDirect3DVertexDeclaration9* declaration=nullptr;device->GetVertexDeclaration(&declaration);
-    if(declaration){D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1];UINT count=0;declaration->GetDeclaration(elements,&count);section("DECL",elements,count*sizeof(D3DVERTEXELEMENT9));declaration->Release();}
-    if(vertices&&stride)section("VERT",vertices,stride*4);
-    {DWORD states[8][34]{};for(DWORD stage=0;stage<8;++stage)for(DWORD type=1;type<34;++type)device->GetTextureStageState(stage,D3DTEXTURESTAGESTATETYPE(type),&states[stage][type]);section("TSS_",states,sizeof states);
-     DWORD render[256]{};for(DWORD type=0;type<256;++type)device->GetRenderState(D3DRENDERSTATETYPE(type),&render[type]);section("RS__",render,sizeof render);}
-    std::fclose(out);
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Movie draw %u dumped: ps=%p vs=%p fvf=%x stride=%u%s",dumped,static_cast<void*>(ps),static_cast<void*>(vs),unsigned(fvf),stride,stages.c_str());
 }
 // Shader creation that DXVK refuses: the game keeps a null handle and draws
 // without the shader. Logged, with the bytecode written to files/ (first few).

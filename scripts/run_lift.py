@@ -99,7 +99,7 @@ def restore_seeds(dis, iat, funcs, seeds):
           f"{len(bogus)} uncalled bogus starts that covered a seed removed")
 
 
-def cmd_catalog(exe, seeds_path, out, seeds_only=False):
+def cmd_catalog(exe, seeds_path, out, seeds_only=False, data_path=None, code_from=None, code_to=None):
     import blur_pe
     blur_pe.compact_instructions()
     blur_pe.memory_guard()
@@ -121,6 +121,23 @@ def cmd_catalog(exe, seeds_path, out, seeds_only=False):
         import disasm32
         dis.find_branch_targets = lambda *a, **k: set()
         disasm32.prologue_starts = lambda *a, **k: set()
+    if data_path:
+        # Addresses in a code section that are data (filter_module_seeds.py:
+        # strings, the IAT and constants D3DCompiler_42 merges into .text).
+        # The callback scan queues every code-range immediate, and these sent
+        # it decoding strings as functions until memory ran out.
+        data_vas = set(json.load(open(data_path)))
+        is_code = dis.is_code_address
+        dis.is_code_address = lambda va: va not in data_vas and is_code(va)
+    if code_from:
+        # The section's code sits between merged read-only data (D3DCompiler_42:
+        # IAT, constants, strings, load config and debug directory before the
+        # first function; SEH scope tables and EH data after the last): nothing
+        # outside [code_from, code_to) is code.
+        code_to = code_to or 0xFFFFFFFF
+        is_code_below = dis.is_code_address
+        dis.is_code_address = lambda va: code_from <= va < code_to and is_code_below(va)
+        seeds = {s for s in seeds if code_from <= s < code_to}
     t = time.time()
     funcs = dis.find_functions(info.code_start, info.code_end, iat, seeds=seeds,
                                release_operands=True)
@@ -312,7 +329,10 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", extra_
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] == "catalog":
-        cmd_catalog(a[1], a[2], a[3], "--seeds-only" in a)
+        data = a[a.index("--data") + 1] if "--data" in a else None
+        code_from = int(a[a.index("--code-from") + 1], 0) if "--code-from" in a else None
+        code_to = int(a[a.index("--code-to") + 1], 0) if "--code-to" in a else None
+        cmd_catalog(a[1], a[2], a[3], "--seeds-only" in a, data, code_from, code_to)
     elif a and a[0] == "lift":
         split = int(a[a.index("--split") + 1]) if "--split" in a else 400
         names = a[a.index("--names") + 1] if "--names" in a else None

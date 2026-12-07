@@ -93,6 +93,9 @@ final class Lang {
                 "Faltam cache/root.pak ou cache/gamedata.pak");
         add("Falta d3dx9_42.dll (Windows/SysWOW64)", "d3dx9_42.dll is missing (Windows/SysWOW64)",
                 "Falta d3dx9_42.dll (Windows/SysWOW64)");
+        add("Falta D3DCompiler_42.dll (Windows/SysWOW64): videos sin color",
+                "D3DCompiler_42.dll is missing (Windows/SysWOW64): movies without colour",
+                "Falta D3DCompiler_42.dll (Windows/SysWOW64): vídeos sem cor");
         add("No se encontraron idiomas.", "No languages found.", "Nenhum idioma encontrado.");
         add("Copia los archivos de tu juego en memoria interna/blur.", "Copy your game files to internal storage/blur.",
                 "Copie os arquivos do seu jogo para o armazenamento interno/blur.");

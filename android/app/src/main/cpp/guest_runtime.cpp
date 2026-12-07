@@ -773,9 +773,9 @@ void testGuestCriticalSections(){
 extern "C" const recomp_dispatch_entry_t server_recomp_dispatch_table[];
 extern "C" const uint32_t server_recomp_dispatch_count;
 #endif
-// Lifted guest modules (recomp/gen_{d3dx,bink,crt}, run_lift.py --prefix): see guest_modules.inc.
-extern "C" const recomp_dispatch_entry_t d3dx_recomp_dispatch_table[],bink_recomp_dispatch_table[],crt_recomp_dispatch_table[];
-extern "C" const uint32_t d3dx_recomp_dispatch_count,bink_recomp_dispatch_count,crt_recomp_dispatch_count;
+// Lifted guest modules (recomp/gen_{d3dx,bink,crt,d3dc}, run_lift.py --prefix): see guest_modules.inc.
+extern "C" const recomp_dispatch_entry_t d3dx_recomp_dispatch_table[],bink_recomp_dispatch_table[],crt_recomp_dispatch_table[],d3dc_recomp_dispatch_table[];
+extern "C" const uint32_t d3dx_recomp_dispatch_count,bink_recomp_dispatch_count,crt_recomp_dispatch_count,d3dc_recomp_dispatch_count;
 namespace {
 // Every indirect call and virtual method resolves its target here, so use an
 // open-addressing table (built once, read-only afterwards) instead of a binary
@@ -798,6 +798,7 @@ struct DispatchHash {
         add(d3dx_recomp_dispatch_table,d3dx_recomp_dispatch_count);
         add(bink_recomp_dispatch_table,bink_recomp_dispatch_count);
         add(crt_recomp_dispatch_table,crt_recomp_dispatch_count);
+        add(d3dc_recomp_dispatch_table,d3dc_recomp_dispatch_count);
 #ifdef NFS_SERVER_DLL
         add(server_recomp_dispatch_table,server_recomp_dispatch_count);
 #endif

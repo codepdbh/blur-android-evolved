@@ -20,6 +20,10 @@ constexpr GuestModuleSpec guestModuleSpecs[]={
     // msvcr90.dll (VC++ 2008 CRT, Windows/WinSxS): Blur imports 204 CRT
     // functions; running the real CRT keeps its exact semantics.
     {"msvcr90.dll",0x02700000u,0x78520000u,0xa3000u,true},
+    // D3DCompiler_42.dll (DirectX June 2010, Windows/SysWOW64): the HLSL
+    // compiler D3DXCompileShader loads. Blur compiles its movie (YUV->RGB)
+    // pixel shaders with it at run time; without it movies show luma only.
+    {"d3dcompiler_42.dll",0x02500000u,0x10000000u,0x1e7000u,true},
 };
 bool isLiftedModuleName(const std::string& dll){for(auto& s:guestModuleSpecs)if(dll==s.name)return s.lifted;return false;}
 struct GuestModule {
@@ -207,7 +211,9 @@ void bindDeferredModuleImports(){
         uint32_t handle=loadGuestModule(item.dll),va=0;
         if(!handle)throw GuestStop(item.dll+" is required: copy it into the blur folder (DirectX runtime, from Windows/SysWOW64)");
         if(!guestModuleExport(handle,item.name,va))throw GuestStop(item.dll+" has no export "+item.name);
-        if(item.dll=="binkw32.dll"){
+        // Blur's movie audio mixer looks the track up (BinkGetTrackID) for every
+        // sample, ~90k calls a second: those bind straight to the lifted export.
+        if(item.dll=="binkw32.dll"&&item.name!="_BinkGetTrackID@8"){
             uint32_t index=uint32_t(imports.size());tracedImports[index]={va,item.name};
             va=importBase+index*16;imports.push_back({"binkw32.dll!"+item.name+" (trace)",traceForward});
         }
