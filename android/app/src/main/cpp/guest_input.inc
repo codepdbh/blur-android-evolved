@@ -312,6 +312,25 @@ void keyboardMouseObjectInfo(uint32_t kind){
     std::memcpy(ptr(output+32,name.size()+1),name.c_str(),name.size()+1);
     ret(0,4);
 }
+// The player is driving: a race exists, its 3-2-1 has started and the game is
+// not paused. Blur.exe's game object is [0x011AA04C]: IsGamePaused (0x0084D710)
+// is !game[+0xB5D] && game[+0xB54] > 0; game[+0xC90] is the flow object of the
+// load-state script calls (SetLoadStateIntoRace writes 3 to +0x58), whose +0x50
+// is the race Has321Started reads (byte +0x1099).
+bool blurDriving(){
+    auto byteAt=[](uint32_t va){return *static_cast<const uint8_t*>(ptr(va,1));};
+    uint32_t game=read32(0x011AA04Cu);
+    if(!game||!memory->readable(game,0xc94))return false;
+    bool paused=!byteAt(game+0xb5d)&&int32_t(read32(game+0xb54))>0;
+    uint32_t flow=read32(game+0xc90);
+    uint32_t race=flow&&memory->readable(flow,0x5c)?read32(flow+0x50):0;
+    bool started=race&&memory->readable(race+0x1099,1)&&byteAt(race+0x1099);
+    bool driving=started&&!paused;
+    static int last=-1;
+    if(int(driving)!=last){last=driving;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Driving controls %s (race %08x, 3-2-1 %d, paused %d, load state %u)",
+        driving?"on":"off",race,int(started),int(paused),flow&&memory->readable(flow,0x5c)?read32(flow+0x58):0u);}
+    return driving;
+}
 void inputDispatch(){
     uint32_t kind=(inputToken-inputMethodBase)/0x1000,method=((inputToken-inputMethodBase)%0x1000)/16;
     uint32_t self=arg(0);auto found=inputObjects.find(self);
@@ -396,7 +415,7 @@ void inputDispatch(){
             ret(!object.acquired?diNotAcquired:diInvalid,3);return;}
         std::lock_guard<std::mutex> lock(inputMutex);std::memset(ptr(arg(2),object.size),0,object.size);
         if(kind==2&&g_cur_func>=imageBase&&g_cur_func<imageBase+imageSize){
-            inputDrivingMode=read32(0x00925E90)==6; // MW GameFlow state; raw keyboard has no driving action map.
+            inputDrivingMode=blurDriving(); // raw keyboard has no driving action map
             static int lastEnter=-1;int enter=inputKeys[0x1c];
             if(enter!=lastEnter){lastEnter=enter;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Keyboard snapshot Enter=%02x bytes=%u objects=%zu caller=%08x",enter,object.size,object.format.size(),g_cur_func);}
         }

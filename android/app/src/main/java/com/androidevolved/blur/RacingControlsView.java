@@ -80,7 +80,8 @@ final class RacingControlsView extends View {
     private void add(float x, float y, float w, float h, int shape, String icon, int scan, int color) {
         Control c=new Control(x,y,w,h,shape,icon,scan,color);
         // v2: icon layout; positions saved for the old captioned buttons do not apply.
-        c.id="v2."+(racing?"race."+(style.equals("classic")?"":style+"."):"menu.")+scan;
+        // Race controls are "blur.": positions saved for the Most Wanted keys do not apply.
+        c.id="v2."+(racing?"blur.race."+(style.equals("classic")?"":style+"."):"menu.")+scan;
         float factor=layouts.getFloat(c.id+".size",1);
         float cx=layouts.getFloat(c.id+".x",c.area.centerX()/(getWidth()/scale))*(getWidth()/scale);
         float cy=layouts.getFloat(c.id+".y",c.area.centerY()/(getHeight()/scale))*(getHeight()/scale);
@@ -119,34 +120,30 @@ final class RacingControlsView extends View {
         add(w-62,16,46,"settings",EDIT);
         add(w-118,16,46,racing?"menu":"wheel",MODE);
         if(racing) {
+            // Blur PC keyboard defaults (Options > Keyboard, configuration 1).
             add(16,16,46,"pause",1);
-            // Most Wanted PC keyboard defaults.
-            add(72,16,46,"reset",0x13);   // Respot: R
-            add(128,16,46,"map",0x32);    // World map: M
-            add(184,16,46,"sms",0x0f);    // Text messages: Tab
+            add(72,16,46,"mirror",0x0f);   // Rear view: Tab
+            add(128,16,46,"camera",0x2f);  // Change view: V
             if(style.equals("classic")) {
                 add(20,bottom-92,92,"left",0xcb);
                 add(124,bottom-92,92,"right",0xcd);
-                add(228,bottom-66,62,"handbrake",0x39);   // Handbrake: Space
-                add(30,bottom-160,52,"shiftUp",0x2a);     // Shift Up: Left Shift
-                add(92,bottom-160,52,"shiftDown",0x1d);   // Shift Down: Left Control
-                add(154,bottom-160,52,"camera",0x2e);
-                add(w-110,bottom-150,90,150,PEDAL,"gas",0xc8,0xFF1E7A4A);
-                add(w-206,bottom-108,82,108,PEDAL,"brake",0xd0,0xFF8A2A2A);
-                add(w-290,bottom-72,70,"nitro",0x38);     // Nitrous: Left Alt
-                add(w-280,bottom-142,56,"speedbreaker",0x9d); // GAME_ACTION_GAMEBREAKER: Right Control
+                add(228,bottom-66,62,"handbrake",0xd0);   // Handbrake: Down arrow
+                add(w-110,bottom-150,90,150,PEDAL,"gas",0x10,0xFF1E7A4A);    // Accelerate: Q
+                add(w-206,bottom-108,82,108,PEDAL,"brake",0x1e,0xFF8A2A2A);  // Brake / reverse: A
+                add(w-290,bottom-72,70,"fire",0x11);          // Fire forward: W
+                add(w-280,bottom-150,56,"fireBack",0x1f);     // Fire backward: S
+                add(w-352,bottom-118,52,"cycle",0xc8);        // Switch power-up: Up arrow
+                add(w-206,bottom-178,52,"drop",0x20);         // Drop power-up: D
             } else {
                 boolean xbox=style.equals("xbox");
                 add(24,bottom-160,160,160,WHEEL,"stick",STICK,0);
-                add(w-106,bottom-150,86,150,PEDAL,"gas",0xc8,0xFF1E7A4A);
-                add(w-198,bottom-108,78,108,PEDAL,"brake",0xd0,0xFF8A2A2A);
-                add(w-252,bottom-178,58,xbox?"A":"×",0x39);
-                add(w-186,bottom-238,58,xbox?"B":"○",0x38);
-                add(w-318,bottom-238,58,xbox?"X":"□",0x2e);
-                add(w-252,bottom-298,58,xbox?"Y":"△",0x30);
-                add(w-186,bottom-310,52,"speedbreaker",0x9d);
-                add(30,bottom-228,52,"shiftUp",0x2a);
-                add(92,bottom-228,52,"shiftDown",0x1d);
+                add(w-106,bottom-150,86,150,PEDAL,"gas",0x10,0xFF1E7A4A);
+                add(w-198,bottom-108,78,108,PEDAL,"brake",0x1e,0xFF8A2A2A);
+                add(w-252,bottom-178,58,xbox?"A":"×",0x11);   // fire forward
+                add(w-186,bottom-238,58,xbox?"B":"○",0x1f);   // fire backward
+                add(w-318,bottom-238,58,xbox?"X":"□",0x20);   // drop
+                add(w-252,bottom-298,58,xbox?"Y":"△",0xc8);   // switch power-up
+                add(w-330,bottom-150,56,"handbrake",0xd0);
             }
         } else {
             float pad=60,cx=24+pad*1.5f,cy=bottom-pad*1.5f;
@@ -223,9 +220,9 @@ final class RacingControlsView extends View {
     }
     private int faceColor(Control c) {
         if(!racing||style.equals("classic")||c.icon.length()!=1)return 0;
-        if(c.scan==0x2a)return style.equals("xbox")?0xff74df8e:0xff80b8ff;
-        if(c.scan==0x39)return 0xffff7f86;
-        if(c.scan==0x2e)return style.equals("xbox")?0xff80b8ff:0xffdd9cf4;
+        if(c.scan==0x11)return style.equals("xbox")?0xff74df8e:0xff80b8ff;
+        if(c.scan==0x1f)return 0xffff7f86;
+        if(c.scan==0x20)return style.equals("xbox")?0xff80b8ff:0xffdd9cf4;
         return style.equals("xbox")?0xffffd778:0xff74dfb3;
     }
     private void drawIcon(Canvas canvas,Control c,float cx,float cy,float r,boolean on) {
@@ -257,6 +254,19 @@ final class RacingControlsView extends View {
                 canvas.drawArc(cx-s*.95f,cy-s*.95f,cx+s*.95f,cy+s*.95f,130,100,false,line);
                 canvas.drawArc(cx-s*.95f,cy-s*.95f,cx+s*.95f,cy+s*.95f,-50,100,false,line);
                 glyph(canvas,"P",cx,cy,s*.9f,on);break;
+            case "mirror":   // a rear-view mirror
+                canvas.drawRoundRect(cx-s*.95f,cy-s*.45f,cx+s*.95f,cy+s*.35f,s*.35f,s*.35f,line);
+                canvas.drawLine(cx,cy-s*.45f,cx,cy-s*.8f,line);break;
+            case "fire":     // a power-up bolt aimed ahead
+                chevron(canvas,cx,cy-s*.15f,s*.75f,true);chevron(canvas,cx,cy+s*.35f,s*.75f,true);break;
+            case "fireBack":
+                chevron(canvas,cx,cy-s*.35f,s*.75f,false);chevron(canvas,cx,cy+s*.15f,s*.75f,false);break;
+            case "cycle":
+                canvas.drawArc(cx-s*.75f,cy-s*.75f,cx+s*.75f,cy+s*.75f,-60,290,false,line);
+                canvas.drawArc(cx-s*.3f,cy-s*.3f,cx+s*.3f,cy+s*.3f,0,360,false,line);break;
+            case "drop":
+                canvas.drawLine(cx,cy-s*.8f,cx,cy+s*.2f,line);chevron(canvas,cx,cy+s*.05f,s*.5f,false);
+                canvas.drawLine(cx-s*.8f,cy+s*.75f,cx+s*.8f,cy+s*.75f,line);break;
             case "nitro": glyph(canvas,"N₂O",cx,cy,s*.9f,on);break;
             case "speedbreaker":   // a stopwatch
                 canvas.drawCircle(cx,cy+s*.12f,s*.72f,line);canvas.drawLine(cx,cy-s*.6f,cx,cy-s*.85f,line);

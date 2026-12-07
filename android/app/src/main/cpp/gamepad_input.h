@@ -107,16 +107,11 @@ private:
         bool up=buttons_[Up]||hatY_<-.5f,down=buttons_[Down]||hatY_>.5f;
         want[0xcb]=left;want[0xcd]=right;
         if(driving){
-            // Xbox-style racing: RT gas, LT brake/reverse, A handbrake, B nitrous,
-            // X speedbreaker (GAME_ACTION_GAMEBREAKER: Right Control, speed.exe's
-            // key table at 0x8F6E84), Y look back, R3 camera, RB/LB shift up/down,
-            // Start pause.
-            want[0xc8]=up||buttons_[R2]||past(rightTrigger_,0xc8);
-            want[0xd0]=down||buttons_[L2]||past(leftTrigger_,0xd0);
-            want[0x39]=buttons_[A];want[0x1c]=buttons_[A];want[0x38]=buttons_[B];want[0x9d]=buttons_[X];want[0x30]=buttons_[Y];
-            want[0x2e]=buttons_[ThumbR];
-            want[0x2a]=buttons_[R1];want[0x1d]=buttons_[L1];
-            want[0x01]=buttons_[Start]||buttons_[Select];
+            // Blur reads the pad itself through XInput (guest_input.inc) with its
+            // own Xbox racing layout, so nothing is folded into keys while driving:
+            // the keyboard's racing keys (Q gas, A brake, arrows...) would only
+            // double or fight the pad.
+            want.fill(false);
         }else{
             want[0xc8]=up||past(-stickY_,0xc8);want[0xd0]=down||past(stickY_,0xd0);
             want[0x1c]=buttons_[A]||buttons_[Start];want[0x01]=buttons_[B]||buttons_[Select];

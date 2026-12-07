@@ -134,6 +134,16 @@ void readFile(){
 void writeFile(){
     if(arg(4))throw GuestStop("Overlapped WriteFile pending");
     if(!arg(3)||!memory->writable(arg(3),4)){lastError=87;ret(0,5);return;}write32(arg(3),0);
+    // GetStdHandle's output and error handles: the CRT's printf output goes to the log.
+    if(arg(0)==0xf0000204u||arg(0)==0xf0000208u){
+        if(!memory->readable(arg(1),arg(2))){lastError=1784;ret(0,5);return;}
+        std::string text(static_cast<const char*>(ptr(arg(1),arg(2))),arg(2));while(!text.empty()&&(text.back()=='\n'||text.back()=='\r'))text.pop_back();
+        // A race load prints thousands of identical asset warnings: the first
+        // lines in full, then one line per thousand.
+        static unsigned printed=0;
+        if(!text.empty()&&(++printed<=64||printed%1000==0))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest console (%u): %s",printed,text.c_str());
+        write32(arg(3),arg(2));ret(1,5);return;
+    }
     auto file=fileHandles.find(arg(0));if(file==fileHandles.end()){lastError=6;ret(0,5);return;}
     if(!memory->readable(arg(1),arg(2))){lastError=1784;ret(0,5);return;}
     auto* source=static_cast<const uint8_t*>(ptr(arg(1),arg(2)));uint32_t total=0;
