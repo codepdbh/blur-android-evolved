@@ -1,4 +1,4 @@
-struct ResourceLock {void* native;uint32_t guest,size,pitch,rowBytes,rows,flags;CompressedView compressed{};RECT rectangle{};uint32_t nativePitch{};bool mirrored=false;};
+struct ResourceLock {void* native;uint32_t guest,size,pitch,rowBytes,rows,flags;CompressedView compressed{};RECT rectangle{};bool mirrored=false;};
 std::map<uint64_t,ResourceLock> resourceLocks;
 std::set<uint64_t> planeLocks;   // single-channel texture levels (movie planes), for the unlock log
 uint64_t lockKey(uint32_t object,uint32_t subresource){return (uint64_t(object)<<32)|subresource;}
@@ -19,25 +19,29 @@ uint32_t rowBytes(D3DFORMAT format,uint32_t width){
     }
 }
 bool blockCompressed(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
+// CPU-decoded DXT levels: the guest locks the compressed copy only. The native
+// (decoded) level is locked, written and unlocked at the guest's unlock, and
+// only if the guest changed the bytes: Blur relocks the levels of a track's
+// textures to read them back, which costs nothing this way.
+HRESULT lockCompressed(uint32_t address,uint32_t subresource,const RECT* rect,uint32_t flags,uint32_t output){
+    auto view=compressionView(address);
+    if(subresource){view.level=subresource%32;view.face=subresource/32;}
+    auto& texture=*view.texture;uint32_t fullWidth=texture.mipWidth(view.level),fullHeight=texture.mipHeight(view.level);
+    RECT region=rect?*rect:RECT{0,0,static_cast<LONG>(fullWidth),static_cast<LONG>(fullHeight)};
+    if(region.left<0||region.top<0||region.right>static_cast<LONG>(fullWidth)||region.bottom>static_cast<LONG>(fullHeight)||region.right<=region.left||region.bottom<=region.top)
+        throw std::runtime_error("Invalid compressed lock rectangle");
+    if((region.left%4)||(region.top%4)||(region.right%4&&region.right!=static_cast<LONG>(fullWidth))||(region.bottom%4&&region.bottom!=static_cast<LONG>(fullHeight)))
+        throw std::runtime_error("Compressed lock rectangle must follow block boundaries");
+    uint32_t pitch=texture.pitch(view.level),rows=(region.bottom-region.top+3)/4,bytes=((region.right-region.left+3)/4)*texture.blockBytes();
+    uint32_t temporary=allocateGuest(pitch*rows),offset=(region.top/4)*pitch+(region.left/4)*texture.blockBytes();
+    texture.acquire(view.face,view.level);auto& raw=texture.bytes(view.face,view.level);
+    for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*pitch,raw.data()+offset+row*pitch,bytes);
+    resourceLocks.emplace(lockKey(address,subresource),ResourceLock{nullptr,temporary,pitch*rows,pitch,bytes,rows,flags,view,region});
+    write(output,pitch);write(output+4,temporary);return D3D_OK;
+}
 HRESULT lockPixels(uint32_t address,uint32_t subresource,const D3DSURFACE_DESC& desc,
                    const D3DLOCKED_RECT& native,const RECT* rect,uint32_t flags,uint32_t output){
     uint32_t width=rect?rect->right-rect->left:desc.Width,height=rect?rect->bottom-rect->top:desc.Height;
-    auto view=compressionView(address);
-    if(view.texture){
-        if(subresource){view.level=subresource%32;view.face=subresource/32;}
-        auto& texture=*view.texture;uint32_t fullWidth=texture.mipWidth(view.level),fullHeight=texture.mipHeight(view.level);
-        RECT region=rect?*rect:RECT{0,0,static_cast<LONG>(fullWidth),static_cast<LONG>(fullHeight)};
-        if(region.left<0||region.top<0||region.right>static_cast<LONG>(fullWidth)||region.bottom>static_cast<LONG>(fullHeight)||region.right<=region.left||region.bottom<=region.top)
-            throw std::runtime_error("Invalid compressed lock rectangle");
-        if((region.left%4)||(region.top%4)||(region.right%4&&region.right!=static_cast<LONG>(fullWidth))||(region.bottom%4&&region.bottom!=static_cast<LONG>(fullHeight)))
-            throw std::runtime_error("Compressed lock rectangle must follow block boundaries");
-        if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<static_cast<uint32_t>(region.right-region.left)*(texture.mode()==1?2:4))throw std::runtime_error("Invalid decoded texture pitch");
-        uint32_t pitch=texture.pitch(view.level),rows=(region.bottom-region.top+3)/4,bytes=((region.right-region.left+3)/4)*texture.blockBytes();
-        uint32_t temporary=allocateGuest(pitch*rows),offset=(region.top/4)*pitch+(region.left/4)*texture.blockBytes();auto& raw=texture.bytes(view.face,view.level);
-        if(!(flags&D3DLOCK_DISCARD))for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*pitch,raw.data()+offset+row*pitch,bytes);
-        resourceLocks.emplace(lockKey(address,subresource),ResourceLock{native.pBits,temporary,pitch*rows,pitch,bytes,rows,flags,view,region,static_cast<uint32_t>(native.Pitch)});
-        write(output,pitch);write(output+4,temporary);return D3D_OK;
-    }
     uint32_t rows=blockCompressed(desc.Format)?(height+3)/4:height,bytes=rowBytes(desc.Format,width);
     if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<bytes||!rows)throw std::runtime_error("Invalid D3D9 lock pitch");
     uint64_t size=uint64_t(native.Pitch)*rows;if(size>0x7fffffff)throw std::runtime_error("D3D9 lock allocation too large");
@@ -46,25 +50,61 @@ HRESULT lockPixels(uint32_t address,uint32_t subresource,const D3DSURFACE_DESC& 
     resourceLocks.emplace(lockKey(address,subresource),ResourceLock{native.pBits,temporary,static_cast<uint32_t>(size),static_cast<uint32_t>(native.Pitch),bytes,rows,flags});
     write(output,native.Pitch);write(output+4,temporary);return D3D_OK;
 }
-void copyLockBack(uint32_t address,uint32_t subresource){
+// D3DLOCK_DXVK_OVERWRITE (android/dxvk patch): a decoded level locked whole is
+// rewritten whole, so DXVK need not read an evicted level back from the GPU
+// and wait for it.
+constexpr uint32_t lockOverwrite=0x40000000;
+HRESULT lockNativeLevel(uint32_t address,uint32_t subresource,const RECT& region,bool whole,D3DLOCKED_RECT& locked){
+    uint32_t flags=whole?lockOverwrite:0;const RECT* rect=whole?nullptr:&region;
+    switch(objects.at(address).kind){
+    case Kind::Texture:return nativeObject<IDirect3DTexture9>(address)->LockRect(subresource,&locked,rect,flags);
+    case Kind::Cube:return nativeObject<IDirect3DCubeTexture9>(address)->LockRect(static_cast<D3DCUBEMAP_FACES>(subresource/32),subresource%32,&locked,rect,flags);
+    case Kind::Surface:return nativeObject<IDirect3DSurface9>(address)->LockRect(&locked,rect,flags);
+    default:throw std::runtime_error("Compressed lock on an unexpected object");
+    }
+}
+void unlockNativeLevel(uint32_t address,uint32_t subresource){
+    switch(objects.at(address).kind){
+    case Kind::Texture:nativeObject<IDirect3DTexture9>(address)->UnlockRect(subresource);break;
+    case Kind::Cube:nativeObject<IDirect3DCubeTexture9>(address)->UnlockRect(static_cast<D3DCUBEMAP_FACES>(subresource/32),subresource%32);break;
+    default:nativeObject<IDirect3DSurface9>(address)->UnlockRect();break;
+    }
+}
+// Returns whether the native resource is locked (and the caller unlocks it).
+bool copyLockBack(uint32_t address,uint32_t subresource){
     auto lock=resourceLocks.find(lockKey(address,subresource));if(lock==resourceLocks.end())throw std::runtime_error("D3D9 unlock without guest lock");
     auto& data=lock->second;
+    if(data.compressed.texture){
+        auto& texture=*data.compressed.texture;auto& raw=texture.bytes(data.compressed.face,data.compressed.level);
+        uint32_t offset=(data.rectangle.top/4)*data.pitch+(data.rectangle.left/4)*texture.blockBytes();bool changed=false;
+        if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row){
+            uint8_t* target=raw.data()+offset+row*data.pitch;const uint8_t* source=static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch;
+            if(std::memcmp(target,source,data.rowBytes)){std::memcpy(target,source,data.rowBytes);changed=true;}}
+        bool fresh=texture.stored.at(data.compressed.face*texture.levels+data.compressed.level)==CompressedTexture::none;
+        if(changed||(fresh&&!(data.flags&D3DLOCK_READONLY))){
+            uint32_t width=texture.mipWidth(data.compressed.level),height=texture.mipHeight(data.compressed.level);
+            bool whole=data.rectangle.left==0&&data.rectangle.top==0&&data.rectangle.right==static_cast<LONG>(width)&&data.rectangle.bottom==static_cast<LONG>(height);
+            D3DLOCKED_RECT native{};HRESULT status=lockNativeLevel(address,subresource,data.rectangle,whole,native);
+            if(FAILED(status))throw std::runtime_error("Native lock of a decoded DXT level failed: "+std::to_string(uint32_t(status)));
+            if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<static_cast<uint32_t>(data.rectangle.right-data.rectangle.left)*(texture.mode()==1?2:4))throw std::runtime_error("Invalid decoded texture pitch");
+            uint8_t* target=static_cast<uint8_t*>(native.pBits);   // the rectangle's origin, as the decoder expects
+            if(texture.mode()==1)decodeDXT1Rect16(width,height,raw.data(),raw.size(),uint32_t(data.rectangle.left),uint32_t(data.rectangle.top),
+                          uint32_t(data.rectangle.right),uint32_t(data.rectangle.bottom),target,uint32_t(native.Pitch));
+            else decodeDXTRect(texture.mode(),width,height,raw.data(),raw.size(),uint32_t(data.rectangle.left),uint32_t(data.rectangle.top),
+                          uint32_t(data.rectangle.right),uint32_t(data.rectangle.bottom),target,uint32_t(native.Pitch));
+            unlockNativeLevel(address,subresource);
+        }
+        texture.release(data.compressed.face,data.compressed.level,changed);
+        return false;
+    }
     {static unsigned logged=0;if(planeLocks.count(lockKey(address,subresource))&&logged<60){static std::map<uint64_t,uint32_t> lastHash;
         // first bytes of each row of single-channel locks: does Bink write anything?
         uint32_t h=2166136261u,nonzero=0;const uint8_t* g=static_cast<const uint8_t*>(pointer(data.guest));
         for(uint32_t r=0;r<data.rows;++r)for(uint32_t i=0;i<data.rowBytes;++i){uint8_t b=g[r*data.pitch+i];h=(h^b)*16777619u;nonzero+=b!=0;}
-        auto& previous=lastHash[lockKey(address,subresource)];if(previous!=h){previous=h;++logged;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Unlock %08x sub=%u %ux%u fnv=%08x nonzero=%u flags=%x",address,subresource,data.rowBytes,data.rows,h,nonzero,data.flags);}}}if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row)
-        if(!data.compressed.texture)std::memcpy(static_cast<uint8_t*>(data.native)+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
-    if(data.compressed.texture&&!(data.flags&D3DLOCK_READONLY)){
-        auto& texture=*data.compressed.texture;auto& raw=texture.bytes(data.compressed.face,data.compressed.level);
-        uint32_t offset=(data.rectangle.top/4)*data.pitch+(data.rectangle.left/4)*texture.blockBytes();
-        for(uint32_t row=0;row<data.rows;++row)std::memcpy(raw.data()+offset+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
-        uint32_t width=texture.mipWidth(data.compressed.level),height=texture.mipHeight(data.compressed.level);
-        if(texture.mode()==1)decodeDXT1Rect16(width,height,raw.data(),raw.size(),uint32_t(data.rectangle.left),uint32_t(data.rectangle.top),
-                      uint32_t(data.rectangle.right),uint32_t(data.rectangle.bottom),static_cast<uint8_t*>(data.native),data.nativePitch);
-        else decodeDXTRect(texture.mode(),width,height,raw.data(),raw.size(),uint32_t(data.rectangle.left),uint32_t(data.rectangle.top),
-                      uint32_t(data.rectangle.right),uint32_t(data.rectangle.bottom),static_cast<uint8_t*>(data.native),data.nativePitch);
-    }
+        auto& previous=lastHash[lockKey(address,subresource)];if(previous!=h){previous=h;++logged;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Unlock %08x sub=%u %ux%u fnv=%08x nonzero=%u flags=%x",address,subresource,data.rowBytes,data.rows,h,nonzero,data.flags);}}}
+    if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row)
+        std::memcpy(static_cast<uint8_t*>(data.native)+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
+    return true;
 }
 void releaseLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.find(lockKey(address,subresource));if(lock!=resourceLocks.end()){if(!lock->second.mirrored)freeGuest(lock->second.guest);resourceLocks.erase(lock);}}
 // System-memory texture levels keep one guest copy for their lifetime, so a
@@ -119,11 +159,12 @@ HRESULT lockMirroredLevel(uint32_t address,uint32_t level,const D3DSURFACE_DESC&
         for(uint32_t row=0;row<lockRows;++row)std::memcpy(static_cast<uint8_t*>(pointer(mirror.guest+offset))+size_t(row)*mirror.pitch,static_cast<const uint8_t*>(native.pBits)+size_t(row)*native.Pitch,lockBytes);
         if(!rect)found->second.stale=false;
     }else if(!rect)found->second.stale=false;
-    resourceLocks.emplace(lockKey(address,level),ResourceLock{native.pBits,mirror.guest+offset,mirror.pitch*lockRows,mirror.pitch,lockBytes,lockRows,flags,{},{},0,true});
+    resourceLocks.emplace(lockKey(address,level),ResourceLock{native.pBits,mirror.guest+offset,mirror.pitch*lockRows,mirror.pitch,lockBytes,lockRows,flags,{},{},true});
     write(output,mirror.pitch);write(output+4,mirror.guest+offset);return D3D_OK;
 }
 HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
+    if(compressionView(address).texture)return lockCompressed(address,level,rect,flags,output);
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
     // Movie planes (Bink frame buffers are single-channel textures): which ones are locked, how.
@@ -165,6 +206,7 @@ HRESULT unlockVolume(uint32_t address,uint32_t level,IDirect3DVolumeTexture9* te
 }
 HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     uint32_t subresource=face*32+level;if(!output||resourceLocks.count(lockKey(address,subresource)))return D3DERR_INVALIDCALL;
+    if(compressionView(address).texture)return lockCompressed(address,subresource,rect,flags,output);
     auto texture=nativeObject<IDirect3DCubeTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=texture->LockRect(static_cast<D3DCUBEMAP_FACES>(face),level,&lock,rect,flags);if(FAILED(status))return status;
     return lockPixels(address,subresource,desc,lock,rect,flags,output);
@@ -172,6 +214,7 @@ HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,c
 HRESULT lockSurface(uint32_t address,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,0)))return D3DERR_INVALIDCALL;
     staleTextureMirrors(address);   // written through the surface: the texture's copy is behind
+    if(compressionView(address).texture)return lockCompressed(address,0,rect,flags,output);
     auto surface=nativeObject<IDirect3DSurface9>(address);D3DSURFACE_DESC desc{};HRESULT status=surface->GetDesc(&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=surface->LockRect(&lock,rect,flags);if(FAILED(status))return status;return lockPixels(address,0,desc,lock,rect,flags,output);
 }
@@ -192,7 +235,7 @@ template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t of
     void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
     if(!size)size=desc.Size-offset;
     if(entry.mirror){
-        resourceLocks.emplace(lockKey(address,0),ResourceLock{native,entry.mirror+offset,size,size,size,1,flags,{},{},0,true});
+        resourceLocks.emplace(lockKey(address,0),ResourceLock{native,entry.mirror+offset,size,size,size,1,flags,{},{},true});
         write(output,entry.mirror+offset);return D3D_OK;
     }
     uint32_t temporary=allocateGuest(size);

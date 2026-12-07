@@ -1,0 +1,45 @@
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4141,6 +4141,14 @@
+     // DISCARD is also ignored for MANAGED and SYSTEMEM.
+     // DISCARD is not ignored for non-DYNAMIC unlike what the docs say.
+ 
++    // Embedder-private (Blur Android): the caller overwrites the whole level, so
++    // an evicted managed level needs neither its GPU contents read back nor a
++    // wait. A D3D9 runtime ignores DISCARD on managed textures; this flag is
++    // the explicit promise that makes skipping the readback safe.
++    const bool overwrite = (Flags & D3DLOCK_DXVK_OVERWRITE) && fullResource && evict
++                        && !(Flags & D3DLOCK_READONLY);
++    Flags &= ~D3DLOCK_DXVK_OVERWRITE;
++
+     if (!fullResource || desc.Pool != D3DPOOL_DEFAULT)
+       Flags &= ~D3DLOCK_DISCARD;
+ 
+@@ -4202,8 +4210,8 @@
+     else {
+       physSlice = pResource->GetMappedSlice(Subresource);
+ 
+-      if (!alloced || wasWrittenByGPU) {
+-        if (unlikely(wasWrittenByGPU)) {
++      if (!alloced || (wasWrittenByGPU && !overwrite)) {
++        if (unlikely(wasWrittenByGPU && !overwrite)) {
+           Rc<DxvkImage> resourceImage = pResource->GetImage();
+ 
+           Rc<DxvkImage> mappedImage = resourceImage->info().sampleCount != 1
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -31,6 +31,14 @@
+ #include <unordered_map>
+ 
+ namespace dxvk {
++
++  /**
++   * \brief Embedder-private lock flag: the whole level will be overwritten
++   *
++   * Honored for full-level locks of managed textures evicted at unlock
++   * (d3d9.evictManagedOnUnlock): the GPU copy is not read back.
++   */
++  constexpr DWORD D3DLOCK_DXVK_OVERWRITE = 0x40000000;
+ 
+   class D3D9InterfaceEx;
+   class D3D9SwapChainEx;

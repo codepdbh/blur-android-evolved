@@ -126,6 +126,12 @@ target_compile_features(blur_android PRIVATE cxx_std_17)
 target_compile_definitions(blur_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(blur_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
 target_link_options(blur_android PRIVATE "-uANativeActivity_onCreate")
+# The lifted game is ~520 MB of code, but a race runs ~14 MB of it, spread over
+# the whole file: on a 4 GB phone the system keeps only ~20 MB of it resident
+# and refaults it ~1000 times a second. Link the functions a simpleperf profile
+# found (hottest first) next to each other: scripts/symbol_order.py.
+target_link_options(blur_android PRIVATE "-Wl,--symbol-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/symbol_order.txt" "-Wl,--no-warn-symbol-ordering")
+set_property(TARGET blur_android APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/symbol_order.txt")
 target_link_libraries(blur_android PRIVATE native_app_glue android log vulkan dxvk_android aaudio dl)
 if(NFS_GUEST_LTO)
     target_link_options(blur_android PRIVATE -flto=thin "-Wl,--thinlto-jobs=4"

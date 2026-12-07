@@ -381,6 +381,7 @@ static void configurePipelineCache(android_app* app){
     if(!files||!*files)return;
     auto directory=std::filesystem::path(files).parent_path()/"cache"/"dxvk";
     std::error_code error;std::filesystem::create_directories(directory,error);
+    setD3D9CacheDirectory(directory.parent_path().c_str());   // DXT level copies (dxt_shadow.h)
     if(error||access(directory.c_str(),W_OK)!=0){
         __android_log_print(ANDROID_LOG_WARN,"BLUR","DXVK pipeline state cache unavailable; continuing without it");return;
     }

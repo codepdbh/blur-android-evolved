@@ -423,6 +423,16 @@ void d3dDispatch(){
             std::sort(slowest.rbegin(),slowest.rend());std::string line;
             for(size_t i=0;i<slowest.size()&&i<6;++i){char item[64];std::snprintf(item,sizeof item," %08x:%.2fms",slowest[i].second,double(slowest[i].first)/1e6/frames);line+=item;}
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 slowest methods (token:ms/frame):%s",line.c_str());methodTime.clear();
+            {long rss=0,swap=0;if(FILE* status=std::fopen("/proc/self/status","r")){char row[128];while(std::fgets(row,sizeof row,status)){std::sscanf(row,"VmRSS: %ld",&rss);std::sscanf(row,"VmSwap: %ld",&swap);}std::fclose(status);}
+             unsigned long majorFaults=0;{static unsigned long previous=0;unsigned long total=0;if(FILE* stat=std::fopen("/proc/self/stat","r")){char text[1024];size_t n=std::fread(text,1,sizeof text-1,stat);text[n]=0;std::fclose(stat);
+                 if(const char* end=std::strrchr(text,')'))std::sscanf(end+2,"%*c %*d %*d %*d %*d %*d %*u %*lu %*lu %lu",&total);}majorFaults=total-previous;previous=total;}
+             // Where it goes: the guest address space, GPU (kgsl) mappings, everything else.
+             uint64_t guestLow=reinterpret_cast<uintptr_t>(memory->base()),guestHigh=guestLow+GuestMemory::size;long sums[4][2]={};int region=2;
+             if(FILE* maps=std::fopen("/proc/self/smaps","r")){char row[512];while(std::fgets(row,sizeof row,maps)){unsigned long long low,high;long kb;
+                 if(std::sscanf(row,"%llx-%llx",&low,&high)==2&&std::strchr(row,' ')){region=low>=guestLow&&high<=guestHigh?0:std::strstr(row,"kgsl")?1:std::strstr(row,"libblur_android.so")?3:2;continue;}
+                 if(std::sscanf(row,"Rss: %ld",&kb)==1)sums[region][0]+=kb;else if(std::sscanf(row,"Swap: %ld",&kb)==1)sums[region][1]+=kb;}std::fclose(maps);}
+             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Memory: rss %ld MB, swap %ld MB; guest %ld+%ld MB, kgsl %ld+%ld MB, game code %ld MB, other %ld+%ld MB (rss+swap); DXT copies %.1f MB (file %.0f MB); %lu major faults",rss/1024,swap/1024,
+                 sums[0][0]/1024,sums[0][1]/1024,sums[1][0]/1024,sums[1][1]/1024,sums[3][0]/1024,sums[2][0]/1024,sums[2][1]/1024,double(d3d9CompressedShadowBytes())/1048576.0,double(d3d9CompressedShadowFileBytes())/1048576.0,majorFaults);}
             frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}
     }ret(result,count);}
 #endif
