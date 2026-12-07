@@ -21,13 +21,15 @@ final class GameOptions {
     }
 
     static final String RESOLUTION = "resolution", FPS = "fps", WIDESCREEN = "widescreen", LATENCY = "latency",
-            TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", GAMEPAD = "gamepad";
+            TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", GAMEPAD = "gamepad",
+            ONLINE_LOGIN = "online_login";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "75",
-                    new String[] {"100", "75", "50", "720", "480", "360"},
-                    new String[] {"Nativa · máxima calidad", "75% · equilibrada", "50% · máximo rendimiento",
-                            "720p · adaptada a la pantalla", "480p · rendimiento", "360p · máximo rendimiento"}),
+                    new String[] {"100", "75", "50", "720", "540", "480", "360", "300", "240"},
+                    new String[] {"Nativa · máxima calidad", "75% · equilibrada", "50% · rendimiento",
+                            "720p · adaptada a la pantalla", "540p · equilibrada", "480p · rendimiento", "360p · alto rendimiento",
+                            "300p · muy alto rendimiento", "240p · máximo rendimiento"}),
             new Option(FPS, "Límite de FPS", "60",
                     new String[] {"30", "60", "90", "120", "0"},
                     new String[] {"30 FPS · ahorra batería", "60 FPS", "90 FPS", "120 FPS", "Sin límite"}),
@@ -46,6 +48,9 @@ final class GameOptions {
             new Option(GAMEPAD, "Mando Bluetooth/USB", "keys",
                     new String[] {"keys", "directinput"},
                     new String[] {"Como teclado · compatible", "Joystick DirectInput · analógico, experimental"}),
+            new Option(ONLINE_LOGIN, "Inicio de sesión online", "skip",
+                    new String[] {"skip", "show"},
+                    new String[] {"Omitir · servidores de Blur cerrados", "Mostrar al iniciar"}),
     };
 
     private static final String PREFS = "blur_game";
@@ -92,7 +97,7 @@ final class GameOptions {
     /** Render size for the selected resolution on a display of width × height (landscape). */
     static int[] renderSize(Context context, int width, int height) {
         String value = get(context, RESOLUTION);
-        if (value.equals("720") || value.equals("480") || value.equals("360")) {
+        if (!value.equals("100") && !value.equals("75") && !value.equals("50")) {   // a height in lines
             int renderHeight = Integer.parseInt(value);
             return new int[] {Math.round((width * (float) renderHeight / height) / 2f) * 2, renderHeight};
         }

@@ -1,0 +1,122 @@
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4117,6 +4117,7 @@
+ 
+     const bool systemmem = desc.Pool == D3DPOOL_SYSTEMMEM;
+     const bool managed   = IsPoolManaged(desc.Pool);
++    const bool evict     = managed && EvictsManaged(pResource);
+     const bool scratch   = desc.Pool == D3DPOOL_SCRATCH;
+ 
+     bool fullResource = pBox == nullptr;
+@@ -4172,7 +4173,7 @@
+         ctx->invalidateBuffer(cImageBuffer, cBufferSlice);
+       });
+     }
+-    else if ((managed && !m_d3d9Options.evictManagedOnUnlock) || scratch || systemmem) {
++    else if ((managed && !evict) || scratch || systemmem) {
+       // Managed and scratch resources
+       // are meant to be able to provide readback without waiting.
+       // We always keep a copy of them in system memory for this reason.
+@@ -4301,7 +4302,7 @@
+     pResource->SetLocked(Subresource, true);
+ 
+     const bool noDirtyUpdate = Flags & D3DLOCK_NO_DIRTY_UPDATE;
+-    if (likely((pResource->IsManaged() && m_d3d9Options.evictManagedOnUnlock)
++    if (likely(evict
+       || ((desc.Pool == D3DPOOL_DEFAULT || !noDirtyUpdate) && !readOnly))) {
+       if (pBox && MipLevel != 0) {
+         D3DBOX scaledBox = *pBox;
+@@ -4317,7 +4318,7 @@
+       }
+     }
+ 
+-    if (managed && !m_d3d9Options.evictManagedOnUnlock && !readOnly) {
++    if (managed && !evict && !readOnly) {
+       pResource->SetNeedsUpload(Subresource, true);
+ 
+       for (uint32_t i : bit::BitMask(m_activeTextures)) {
+@@ -4346,6 +4347,23 @@
+   }
+ 
+ 
++  bool D3D9DeviceEx::EvictsManaged(
++          D3D9CommonTexture*      pResource) const {
++    if (!m_d3d9Options.evictManagedOnUnlock)
++      return false;
++    // Top-level size: texel blocks of the Vulkan format times the block size.
++    const auto& desc    = *pResource->Desc();
++    const auto& mapping = pResource->GetFormatMapping();
++    const DxvkFormatInfo* info = mapping.IsValid() ? imageFormatInfo(mapping.FormatColor) : nullptr;
++    if (info == nullptr)
++      return true;
++    VkDeviceSize blocks = VkDeviceSize((desc.Width  + info->blockSize.width  - 1) / info->blockSize.width)
++                        * VkDeviceSize((desc.Height + info->blockSize.height - 1) / info->blockSize.height)
++                        * VkDeviceSize(std::max(desc.Depth, 1u));
++    return blocks * info->elementSize >= VkDeviceSize(std::max(m_d3d9Options.evictManagedMinSize, 0));
++  }
++
++
+   HRESULT D3D9DeviceEx::UnlockImage(
+         D3D9CommonTexture*      pResource,
+         UINT                    Face,
+@@ -4365,7 +4383,7 @@
+     const D3DBOX& box = pResource->GetDirtyBox(Face);
+     bool shouldFlush  = pResource->GetMapMode() == D3D9_COMMON_TEXTURE_MAP_MODE_BACKED;
+          shouldFlush &= box.Left < box.Right && box.Top < box.Bottom && box.Front < box.Back;
+-         shouldFlush &= !pResource->IsManaged() || m_d3d9Options.evictManagedOnUnlock;
++         shouldFlush &= !pResource->IsManaged() || EvictsManaged(pResource);
+ 
+     if (shouldFlush) {
+         this->FlushImage(pResource, Subresource);
+@@ -4377,7 +4395,7 @@
+     // and we aren't managed (for sysmem copy.)
+     bool shouldToss  = pResource->GetMapMode() == D3D9_COMMON_TEXTURE_MAP_MODE_BACKED;
+          shouldToss &= !pResource->IsDynamic();
+-         shouldToss &= !pResource->IsManaged() || m_d3d9Options.evictManagedOnUnlock;
++         shouldToss &= !pResource->IsManaged() || EvictsManaged(pResource);
+ 
+     if (shouldToss) {
+       pResource->DestroyBufferSubresource(Subresource);
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -704,6 +704,15 @@
+             D3D9CommonTexture*      pResource,
+             UINT                    Subresource);
+ 
++    /**
++     * \brief Whether a managed texture drops its system-memory copy at unlock
++     *
++     * d3d9.evictManagedOnUnlock, for textures whose top level is at least
++     * d3d9.evictManagedMinSize bytes.
++     */
++    bool EvictsManaged(
++            D3D9CommonTexture*      pResource) const;
++
+     void EmitGenerateMips(
+             D3D9CommonTexture* pResource);
+ 
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -45,6 +45,7 @@
+     this->presentInterval               = config.getOption<int32_t>     ("d3d9.presentInterval",               -1);
+     this->shaderModel                   = config.getOption<int32_t>     ("d3d9.shaderModel",                   3);
+     this->evictManagedOnUnlock          = config.getOption<bool>        ("d3d9.evictManagedOnUnlock",          false);
++    this->evictManagedMinSize           = config.getOption<int32_t>     ("d3d9.evictManagedMinSize",           0);
+     this->dpiAware                      = config.getOption<bool>        ("d3d9.dpiAware",                      true);
+     this->strictConstantCopies          = config.getOption<bool>        ("d3d9.strictConstantCopies",          false);
+     this->strictPow                     = config.getOption<bool>        ("d3d9.strictPow",                     true);
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -35,6 +35,12 @@
+     /// Whether or not managed resources should stay in memory until unlock, or until manually evicted.
+     bool evictManagedOnUnlock;
+ 
++    /// With evictManagedOnUnlock: managed textures whose top level is smaller
++    /// than this many bytes keep their system-memory copy. A game that rewrites
++    /// a small managed texture every frame would otherwise have the GPU image
++    /// read back, and the GPU waited for, at each lock.
++    int32_t evictManagedMinSize;
++
+     /// Whether or not to set the process as DPI aware in Windows when the API interface is created.
+     bool dpiAware;
+ 

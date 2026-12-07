@@ -29,3 +29,5 @@ void typeGuestText(const std::vector<uint32_t>& characters);
 void setGuestLanguage(const char* language);
 void setGuestResolution(unsigned width,unsigned height);
 void setGuestFrameLimit(unsigned framesPerSecond);
+/** false: NetServices.NetworkConnectionActive reports no network, so the game skips its online-account screen. */
+void setGuestOnlineLogin(bool show);

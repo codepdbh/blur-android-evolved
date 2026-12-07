@@ -155,6 +155,7 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeFrameLimit(int framesPerSecond);
     private static native void nativeWidescreen(boolean enabled);
     private static native void nativeOnlineServer(String host);
+    private static native void nativeOnlineLogin(boolean show);
     private static native void nativeNetworkIdentity(long identity);
     private static native void nativeGamepadConnected(boolean connected);
     private static native void nativeGamepadDevices(int[] ids);
@@ -243,6 +244,7 @@ public final class GameActivity extends NativeActivity {
         nativeWidescreen(launch.getBooleanExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on")));
         String server = launch.getStringExtra("onlineServer");
         nativeOnlineServer(GameOptions.validServer(server) ? server : GameOptions.onlineServer(this));
+        nativeOnlineLogin(launch.getBooleanExtra("onlineLogin", GameOptions.get(this, GameOptions.ONLINE_LOGIN).equals("show")));
         nativeMinimapTop(launch.getBooleanExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top")));
         nativeBackBuffers(launch.getIntExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY))));
         nativeCpuTextures(launch.getBooleanExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu")));

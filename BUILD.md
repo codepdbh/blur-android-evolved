@@ -63,6 +63,7 @@ build/Blur-Recompiled.exe --windowed
 ```bash
 git clone --branch native-1.9.2b https://github.com/Joshua-Ashton/dxvk-native.git work/dxvk-native
 python references/nfsu2-recompiled/ports/dxvk_android/prepare.py work/dxvk-native work/dxvk-source
+(cd work/dxvk-source && for p in ../../android/dxvk/*.patch; do patch -p1 --binary < "$p"; done)
 python scripts/dxvk_shaders.py work/dxvk-source
 ```
 

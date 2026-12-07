@@ -334,6 +334,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nati
     setGuestLanguage(value);env->ReleaseStringUTFChars(language,value);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeResolution(JNIEnv*,jclass,jint width,jint height){setGuestResolution(unsigned(width),unsigned(height));}
+extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeOnlineLogin(JNIEnv*,jclass,jboolean show){setGuestOnlineLogin(show==JNI_TRUE);}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeFrameLimit(JNIEnv*,jclass,jint cap){setGuestFrameLimit(unsigned(cap));}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeGamepadConnected(JNIEnv*,jclass,jboolean connected){setGuestPadConnected(connected==JNI_TRUE);}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeGamepadDevices(JNIEnv* env,jclass,jintArray ids){
@@ -401,6 +402,11 @@ static void configureAdapterIdentity(android_app* app){
         // 4 GB phone without BC formats (decoded to RGBA) both copies of Blur's
         // textures got the game killed for memory at the title screen.
         std::fputs("d3d9.evictManagedOnUnlock = True\n",out);
+        // Except small ones (top level under 16 KB, android/dxvk/0001 patch):
+        // Blur rewrites two 8x8 managed cube maps every frame, and an evicted
+        // texture is read back from the GPU at each lock, waiting for the GPU
+        // (70-85 ms a frame on the Redmi Note 8).
+        std::fputs("d3d9.evictManagedMinSize = 16384\n",out);
         std::fclose(out);setenv("DXVK_CONFIG_FILE",path.c_str(),1);
     }else __android_log_print(ANDROID_LOG_WARN,"BLUR","dxvk.conf not written: shadow detail stays unavailable");
 }

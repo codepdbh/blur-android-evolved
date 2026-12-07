@@ -30,6 +30,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <unordered_map>
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -395,7 +396,10 @@ void d3dDispatch(){
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
     try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
-    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;bridgeTime+=token==0x7e002110u?spent:spent*64;presentTime+=token==0x7e002110u?spent:std::chrono::nanoseconds{};}
+    // Sampled time per method token, for the slowest-methods line of the report.
+    static std::unordered_map<uint32_t,std::pair<uint64_t,uint32_t>> methodTime;
+    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;bridgeTime+=token==0x7e002110u?spent:spent*64;presentTime+=token==0x7e002110u?spent:std::chrono::nanoseconds{};
+        auto& entry=methodTime[token];entry.first+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count())*(token==0x7e002110u?1:64);++entry.second;}
     if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
         static FramePacer pacer;
@@ -415,6 +419,10 @@ void d3dDispatch(){
         if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
+            std::vector<std::pair<uint64_t,uint32_t>> slowest;for(auto& [method,entry]:methodTime)slowest.push_back({entry.first,method});
+            std::sort(slowest.rbegin(),slowest.rend());std::string line;
+            for(size_t i=0;i<slowest.size()&&i<6;++i){char item[64];std::snprintf(item,sizeof item," %08x:%.2fms",slowest[i].second,double(slowest[i].first)/1e6/frames);line+=item;}
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 slowest methods (token:ms/frame):%s",line.c_str());methodTime.clear();
             frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}
     }ret(result,count);}
 #endif
@@ -821,7 +829,27 @@ extern "C" recomp_func_t recomp_lookup(uint32_t va) {
     return hash.find(va);
 }
 extern "C" int nfs_guest_readable(uint32_t va,uint32_t n){return memory&&memory->readable(va,n);}
+// Blur's Lua binding NetServices.NetworkConnectionActive (0x00C17180, a C
+// closure the Lua VM calls indirectly): lua_pushboolean(L, adapterMonitor.connected)
+// with the monitor's byte at 0x011B3749, then return 1. Profile/Boot.lua opens the
+// online-account screen (Account/NetLogin.lua) at start-up on PC only when it is
+// true; with it false the game boots straight into offline play, as on a PC
+// without a network. Blur's online services (Demonware) are shut down, so unless
+// the player asks for the login screen the binding answers false. Sockets, LAN
+// and GetAdaptersInfo stay as they are.
+std::atomic<bool> showOnlineLogin{false};
+void networkConnectionActiveBinding(){
+    uint32_t state=arg(0);uint8_t connected=*static_cast<const uint8_t*>(ptr(0x011B3749u,1));
+    bool reported=connected&&showOnlineLogin.load();
+    static bool logged=false;
+    if(!logged){logged=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","NetServices.NetworkConnectionActive: adapter %s, reported %s (online login %s)",
+        connected?"connected":"down",reported?"true":"false",showOnlineLogin.load()?"shown":"skipped");}
+    callGuest(0x00AE2D90u,{state,reported?1u:0u},8);   // lua_pushboolean (cdecl: the caller pops 8 bytes)
+    ret(1,0);
+}
+void setGuestOnlineLogin(bool show){showOnlineLogin=show;}
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
+    if(va==0x00C17180u)return networkConnectionActiveBinding;
     if(crtSortTestActive&&va==crtSortTestAddress)return crtQsort;
     if(crtSortTestActive&&va==crtCompareTestAddress)return crtCompareTest;
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;

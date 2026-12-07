@@ -219,7 +219,11 @@ final class Lang {
         add("50% · máximo rendimiento", "50% · best performance", "50% · máximo desempenho");
         add("720p · adaptada a la pantalla", "720p · fitted to the screen", "720p · ajustada à tela");
         add("480p · rendimiento", "480p · performance", "480p · desempenho");
-        add("360p · máximo rendimiento", "360p · best performance", "360p · máximo desempenho");
+        add("540p · equilibrada", "540p · balanced", "540p · equilibrada");
+        add("360p · alto rendimiento", "360p · high performance", "360p · alto desempenho");
+        add("300p · muy alto rendimiento", "300p · very high performance", "300p · desempenho muito alto");
+        add("240p · máximo rendimiento", "240p · best performance", "240p · máximo desempenho");
+        add("50% · rendimiento", "50% · performance", "50% · desempenho");
         add("Límite de FPS", "FPS limit", "Limite de FPS");
         add("30 FPS · ahorra batería", "30 FPS · saves battery", "30 FPS · economiza bateria");
         add("Sin límite", "Unlimited", "Sem limite");
@@ -239,6 +243,9 @@ final class Lang {
         add("Mando Bluetooth/USB", "Bluetooth/USB gamepad", "Controle Bluetooth/USB");
         add("Como teclado · compatible", "As keyboard · compatible", "Como teclado · compatível");
         add("Joystick DirectInput · analógico, experimental", "DirectInput joystick · analog, experimental", "Joystick DirectInput · analógico, experimental");
+        add("Inicio de sesión online", "Online sign-in", "Login online");
+        add("Omitir · servidores de Blur cerrados", "Skip · Blur's servers are closed", "Pular · servidores do Blur fechados");
+        add("Mostrar al iniciar", "Show at start-up", "Mostrar ao iniciar");
 
         // In-game dialogs and touch controls (GameActivity, RacingControlsView).
         add("Este dispositivo no dispone de acelerómetro", "This device has no accelerometer", "Este dispositivo não tem acelerômetro");
