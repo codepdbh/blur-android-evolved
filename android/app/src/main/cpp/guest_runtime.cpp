@@ -299,7 +299,13 @@ void checkGuestBackedge() {
     checkGuestThreadCancellation();
     while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
     if(stopRequested.load())throw GuestStop("Guest execution cancelled");
-    checkGuestSlice();
+    // 0x00847000 is Blur's recursive spinlock (lock cmpxchg8b on an owner/count
+    // pair, retried with no pause or yield). Here 65536 back edges in it mean
+    // another guest thread owns the lock, and that thread can only release it
+    // while it has the machine: hand it over now instead of spinning out a 3 ms
+    // render slice against the audio thread's 500 us (a 12 s frame stall).
+    if(g_cur_func==0x00847000u&&machine.hasWaiters())yieldGuestMachine();
+    else checkGuestSlice();
     if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
 }
 constexpr uint32_t importBase = 0x7f000000u;
@@ -843,14 +849,14 @@ struct DispatchHash {
         return nullptr;
     }
 };
+const DispatchHash& dispatchHash(){static const DispatchHash hash;return hash;}
 }
 extern "C" recomp_func_t recomp_lookup(uint32_t va) {
     // Sound/input/D3D COM and import stubs resolve in recomp_lookup_import.
     // Avoid an always-failing hash probe on every native method call. The
     // table constructor checks that no lifted module occupies this range.
     if(va-0x7c000000u<0x04000000u)return nullptr;
-    static const DispatchHash hash;
-    return hash.find(va);
+    return dispatchHash().find(va);
 }
 extern "C" int nfs_guest_readable(uint32_t va,uint32_t n){return memory&&memory->readable(va,n);}
 // Blur's Lua binding NetServices.NetworkConnectionActive (0x00C17180, a C
@@ -877,6 +883,12 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     if(crtSortTestActive&&va==crtSortTestAddress)return crtQsort;
     if(crtSortTestActive&&va==crtCompareTestAddress)return crtCompareTest;
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;
+    // Every indirect call asks here first. A lifted function answers from the
+    // hash at once: the SecuROM VM lookup behind nfs_override_lookup reads ten
+    // guest context slots per call (~3% of the machine in a race) and only
+    // ever matches its cpuid stubs in heap/data, which are never lifted (and
+    // a lifted copy of one would run the same cpuid; and; ret).
+    if(recomp_func_t lifted=recomp_lookup(va))return lifted;
     return nfs_override_lookup(va);
 }
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {

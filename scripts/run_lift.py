@@ -264,8 +264,10 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", extra_
         a = fd["address"]
         try:
             if a in overrides:
-                code = (f"/* OVERRIDE: {overrides[a]} */\n"
-                        f"void sub_{a:08X}(void) {{ recomp_func_t _f = recomp_lookup_manual(0x{a:08X}u);"
+                code = (f"/* OVERRIDE: {overrides[a]} (native code from nfs_override_lookup: recomp_lookup_manual\n"
+                        f" * answers lifted VAs from the dispatch table first and would return this stub) */\n"
+                        f"void (*nfs_override_lookup(uint32_t va))(void);\n"
+                        f"void sub_{a:08X}(void) {{ recomp_func_t _f = (recomp_func_t)nfs_override_lookup(0x{a:08X}u);"
                         f" if (_f) {{ _f(); return; }} RECOMP_UNIMPL(0x{a:08X}u, \"override missing\"); }}")
                 stats["overridden"] += 1
             elif a in excluded:
