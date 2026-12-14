@@ -109,6 +109,21 @@ std::atomic<uint32_t> configuredBackBuffers{2};
 // Launcher "Texturas comprimidas: convertir en CPU": DXT decoded to RGBA8 even when the
 // driver reports BC support, for drivers whose BC sampling is broken.
 std::atomic<bool> forceCpuTextures{false};
+// Launcher "Detalle de texturas": how many of the largest levels CPU-decoded DXT
+// textures leave out on the GPU. Decoded, they take 4x (DXT1) or 4x (DXT5) the
+// memory of the PC's compressed textures: a race filled a 3.7 GB phone (Redmi
+// Note 8: 94 MB available, the guest heap swapped out, 13k major faults per
+// report). One level less is a quarter of that, and a quarter of the decoding.
+std::atomic<uint32_t> textureDetailSkip{0};
+// Levels to leave out of a decoded texture: never below 64 texels on the short
+// side, and never the only level (the guest's level 0 data would have no home).
+uint32_t decodedLevelSkip(uint32_t width,uint32_t height,uint32_t levels){
+    uint32_t skip=textureDetailSkip.load();
+    while(skip&&(std::min(width,height)>>skip)<64)--skip;
+    if(levels==1)return 0;
+    if(levels&&skip>=levels)skip=levels-1;
+    return skip;
+}
 uint32_t hostBackBufferCount(uint32_t requested){
     uint32_t count=std::max(requested,configuredBackBuffers.load());
     static bool logged=false;
@@ -134,7 +149,28 @@ D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD us
     HRESULT supported=d3d->CheckDeviceFormat(parameters.AdapterOrdinal,parameters.DeviceType,mode.Format,usage,type,format);d3d->Release();
     return SUCCEEDED(supported)?format:decoded;
 }
-void describeOriginal(uint32_t address,D3DSURFACE_DESC* desc){auto view=compressionView(address);if(view.texture&&desc)desc->Format=static_cast<D3DFORMAT>(view.texture->format);}
+void describeOriginal(uint32_t address,D3DSURFACE_DESC* desc,int level=-1){auto view=compressionView(address);if(!view.texture||!desc)return;
+    // A left-out level's stand-in describes itself as its texture's level.
+    if(level<0&&view.texture->dropped(view.level)){auto& object=objects.at(address);
+        if(object.parent){auto& parent=objects.at(object.parent);
+            if(parent.kind==Kind::Texture)static_cast<IDirect3DTexture9*>(parent.native)->GetLevelDesc(0,desc);
+            else if(parent.kind==Kind::Cube)static_cast<IDirect3DCubeTexture9*>(parent.native)->GetLevelDesc(0,desc);}}
+    desc->Format=static_cast<D3DFORMAT>(view.texture->format);
+    uint32_t guestLevel=level<0?view.level:uint32_t(level);
+    if(view.texture->skip){desc->Width=view.texture->mipWidth(guestLevel);desc->Height=view.texture->mipHeight(guestLevel);}}
+// The native level behind a guest level of a texture with left-out levels.
+uint32_t nativeTextureLevel(uint32_t address,uint32_t level){auto view=compressionView(address);return view.texture?view.texture->nativeLevel(level):level;}
+// The surface of a left-out level: a 1x1 system-memory stand-in, one per request
+// (wrap() keys objects by native pointer, so sharing the first kept level's surface
+// made two guest levels one object, and Blur, which locks levels through their
+// surfaces, then crashed on the data). Locks go to the compressed copy only and
+// GetDesc reports the guest level (describeOriginal), so the stand-in is never drawn.
+IDirect3DSurface9* leftOutLevelSurface(IDirect3DBaseTexture9* texture){
+    IDirect3DDevice9* device=nullptr;if(FAILED(texture->GetDevice(&device)))return nullptr;
+    IDirect3DSurface9* surface=nullptr;device->CreateOffscreenPlainSurface(1,1,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&surface,nullptr);device->Release();
+    return surface;
+}
+uint32_t guestLevelCount(uint32_t address,uint32_t native){auto view=compressionView(address);return view.texture?view.texture->levels:native;}
 }
 uint64_t d3d9CompressedShadowBytes(){return compressedShadowBytes.load();}
 uint64_t d3d9CompressedShadowFileBytes(){return compressedShadowFileBytes.load();}
@@ -142,6 +178,7 @@ void setD3D9CacheDirectory(const char* directory){
     shadowStore.open(directory);
     if(!shadowStore.ready())NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","DXT level cache unavailable in %s: compressed copies stay in memory",directory);
 }
+void setD3D9TextureDetail(unsigned skip){textureDetailSkip=skip>2?2u:skip;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Decoded DXT textures leave out %u level(s)",textureDetailSkip.load());}
 void setD3D9Compatibility(bool cpuTextures,unsigned backBuffers){
     forceCpuTextures=cpuTextures;configuredBackBuffers=backBuffers<1?1u:backBuffers>3?3u:backBuffers;
 }
@@ -325,24 +362,31 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 Reset backbuffer %ux%u result=%08x",p.BackBufferWidth,p.BackBufferHeight,uint32_t(status));return status;}
         case 23:{*argumentCount=9;if(args[8])throw std::runtime_error("Shared texture handle pending");if(!args[7])return D3DERR_INVALIDCALL;
             auto original=static_cast<D3DFORMAT>(args[5]),format=nativeTextureFormat(device,original,args[4],D3DRTYPE_TEXTURE);IDirect3DTexture9* texture=nullptr;
-            HRESULT status=device->CreateTexture(args[1],args[2],args[3],args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
+            uint32_t skip=format!=original?decodedLevelSkip(args[1],args[2],args[3]):0;
+            HRESULT status=device->CreateTexture(std::max(1u,args[1]>>skip),std::max(1u,args[2]>>skip),args[3]?args[3]-skip:0,args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Texture):0;
             if(args[4]&1){static unsigned logged=0;if(++logged<=96)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 render target texture %ux%u levels=%u usage=%08x format=%u status=%08x object=%08x",args[1],args[2],args[3],args[4],unsigned(original),uint32_t(status),address);}
-            if(address&&format!=original){objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,args[1],args[2],texture->GetLevelCount(),1);static unsigned fallbacks=0;
-                if(++fallbacks<=8||!(fallbacks&255))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","CPU DXT fallback texture %ux%u format=%u (%u so far)",args[1],args[2],original,fallbacks);}
+            if(address&&format!=original){auto& compressed=objects.at(address).compressed.texture;compressed=std::make_shared<CompressedTexture>(original,args[1],args[2],texture->GetLevelCount()+skip,1);compressed->skip=skip;static unsigned fallbacks=0;
+                if(++fallbacks<=8||!(fallbacks&255))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","CPU DXT fallback texture %ux%u format=%u levels left out %u (%u so far)",args[1],args[2],original,skip,fallbacks);}
             write(args[7],address);return status;}
         case 25:{*argumentCount=8;if(args[7])throw std::runtime_error("Shared cube handle pending");if(!args[6])return D3DERR_INVALIDCALL;
             auto original=static_cast<D3DFORMAT>(args[4]),format=nativeTextureFormat(device,original,args[3],D3DRTYPE_CUBETEXTURE);IDirect3DCubeTexture9* texture=nullptr;
-            HRESULT status=device->CreateCubeTexture(args[1],args[2],args[3],format,static_cast<D3DPOOL>(args[5]),&texture,nullptr);
+            uint32_t skip=format!=original?decodedLevelSkip(args[1],args[1],args[2]):0;
+            HRESULT status=device->CreateCubeTexture(std::max(1u,args[1]>>skip),args[2]?args[2]-skip:0,args[3],format,static_cast<D3DPOOL>(args[5]),&texture,nullptr);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 CreateCubeTexture edge=%u levels=%u usage=%08x format=%u nativeFormat=%u pool=%u status=%08x output=%08x",args[1],args[2],args[3],unsigned(original),unsigned(format),args[5],uint32_t(status),args[6]);
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Cube):0;
-            if(address&&format!=original)objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,args[1],args[1],texture->GetLevelCount(),6);
+            if(address&&format!=original){auto& compressed=objects.at(address).compressed.texture;compressed=std::make_shared<CompressedTexture>(original,args[1],args[1],texture->GetLevelCount()+skip,6);compressed->skip=skip;}
             write(args[6],address);return status;}
 #include "d3d9_device_methods.inc"
     }}
     if(kind==3){auto texture=static_cast<IDirect3DTexture9*>(object);
-        if(method==17){*argumentCount=3;auto desc=static_cast<D3DSURFACE_DESC*>(pointer(args[2]));HRESULT status=texture->GetLevelDesc(args[1],desc);if(SUCCEEDED(status))describeOriginal(args[0],desc);return status;}
-        if(method==18){*argumentCount=3;IDirect3DSurface9* surface=nullptr;HRESULT status=texture->GetSurfaceLevel(args[1],&surface);uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);auto view=compressionView(args[0]);view.level=args[1];objects.at(address).compressed=view;}write(args[2],address);return status;}
+        if(method==13){*argumentCount=1;return guestLevelCount(args[0],texture->GetLevelCount());}
+        if((method>=17&&method<=19)&&args[1]>=guestLevelCount(args[0],texture->GetLevelCount())){*argumentCount=method==19?5:3;return D3DERR_INVALIDCALL;}
+        if(method==21&&compressionView(args[0]).texture){*argumentCount=2;return texture->AddDirtyRect(nullptr);}
+        if(method==17){*argumentCount=3;auto desc=static_cast<D3DSURFACE_DESC*>(pointer(args[2]));HRESULT status=texture->GetLevelDesc(nativeTextureLevel(args[0],args[1]),desc);if(SUCCEEDED(status))describeOriginal(args[0],desc,int(args[1]));return status;}
+        if(method==18){*argumentCount=3;IDirect3DSurface9* surface=nullptr;auto view=compressionView(args[0]);
+            HRESULT status=view.texture&&view.texture->dropped(args[1])?((surface=leftOutLevelSurface(texture))?D3D_OK:E_OUTOFMEMORY):texture->GetSurfaceLevel(nativeTextureLevel(args[0],args[1]),&surface);
+            uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);view.level=args[1];objects.at(address).compressed=view;}write(args[2],address);return status;}
         if(method==19){*argumentCount=5;return lockTexture(args[0],args[1],args[2],static_cast<const RECT*>(pointer(args[3])),args[4]);}
         if(method==20){*argumentCount=2;HRESULT status=copyLockBack(args[0],args[1])?texture->UnlockRect(args[1]):D3D_OK;releaseLock(args[0],args[1]);return status;}}
     if(kind==14){auto texture=static_cast<IDirect3DVolumeTexture9*>(object);   // IDirect3DVolumeTexture9 17..21
@@ -352,8 +396,14 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         if(method==20){*argumentCount=2;return unlockVolume(args[0],args[1],texture);}
         if(method==21){*argumentCount=2;return texture->AddDirtyBox(static_cast<const D3DBOX*>(pointer(args[1])));}}
     if(kind==4){auto texture=static_cast<IDirect3DCubeTexture9*>(object);
-        if(method==17){*argumentCount=3;auto desc=static_cast<D3DSURFACE_DESC*>(pointer(args[2]));HRESULT status=texture->GetLevelDesc(args[1],desc);if(SUCCEEDED(status))describeOriginal(args[0],desc);return status;}
-        if(method==18){*argumentCount=4;IDirect3DSurface9* surface=nullptr;HRESULT status=texture->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(args[1]),args[2],&surface);uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);auto view=compressionView(args[0]);view.face=args[1];view.level=args[2];objects.at(address).compressed=view;}write(args[3],address);return status;}
+        if(method==13){*argumentCount=1;return guestLevelCount(args[0],texture->GetLevelCount());}
+        if(method==17&&args[1]>=guestLevelCount(args[0],texture->GetLevelCount())){*argumentCount=3;return D3DERR_INVALIDCALL;}
+        if((method==18||method==19)&&args[2]>=guestLevelCount(args[0],texture->GetLevelCount())){*argumentCount=method==19?6:4;return D3DERR_INVALIDCALL;}
+        if(method==21&&compressionView(args[0]).texture){*argumentCount=3;return texture->AddDirtyRect(static_cast<D3DCUBEMAP_FACES>(args[1]),nullptr);}
+        if(method==17){*argumentCount=3;auto desc=static_cast<D3DSURFACE_DESC*>(pointer(args[2]));HRESULT status=texture->GetLevelDesc(nativeTextureLevel(args[0],args[1]),desc);if(SUCCEEDED(status))describeOriginal(args[0],desc,int(args[1]));return status;}
+        if(method==18){*argumentCount=4;IDirect3DSurface9* surface=nullptr;auto view=compressionView(args[0]);
+            HRESULT status=view.texture&&view.texture->dropped(args[2])?((surface=leftOutLevelSurface(texture))?D3D_OK:E_OUTOFMEMORY):texture->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(args[1]),nativeTextureLevel(args[0],args[2]),&surface);
+            uint32_t address=SUCCEEDED(status)?wrap(surface,Kind::Surface):0;if(address){attachTextureSurface(args[0],address);view.face=args[1];view.level=args[2];objects.at(address).compressed=view;}write(args[3],address);return status;}
         if(method==19){*argumentCount=6;return lockCube(args[0],args[1],args[2],args[3],static_cast<const RECT*>(pointer(args[4])),args[5]);}
         if(method==20){*argumentCount=3;uint32_t subresource=args[1]*32+args[2];HRESULT status=copyLockBack(args[0],subresource)?texture->UnlockRect(static_cast<D3DCUBEMAP_FACES>(args[1]),args[2]):D3D_OK;releaseLock(args[0],subresource);return status;}}
     if(kind==5){auto surface=static_cast<IDirect3DSurface9*>(object);

@@ -81,7 +81,10 @@ bool copyLockBack(uint32_t address,uint32_t subresource){
             uint8_t* target=raw.data()+offset+row*data.pitch;const uint8_t* source=static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch;
             if(std::memcmp(target,source,data.rowBytes)){std::memcpy(target,source,data.rowBytes);changed=true;}}
         bool fresh=texture.stored.at(data.compressed.face*texture.levels+data.compressed.level)==CompressedTexture::none;
-        if(changed||(fresh&&!(data.flags&D3DLOCK_READONLY))){
+        // A left-out level (texture detail) has no native level: only its compressed copy is kept.
+        // The others go to the native level `skip` below; a surface already is that level.
+        if(texture.skip&&!texture.dropped(data.compressed.level)&&objects.at(address).kind!=Kind::Surface)subresource=data.compressed.face*32+texture.nativeLevel(data.compressed.level);
+        if(!texture.dropped(data.compressed.level)&&(changed||(fresh&&!(data.flags&D3DLOCK_READONLY)))){
             uint32_t width=texture.mipWidth(data.compressed.level),height=texture.mipHeight(data.compressed.level);
             bool whole=data.rectangle.left==0&&data.rectangle.top==0&&data.rectangle.right==static_cast<LONG>(width)&&data.rectangle.bottom==static_cast<LONG>(height);
             D3DLOCKED_RECT native{};HRESULT status=lockNativeLevel(address,subresource,data.rectangle,whole,native);

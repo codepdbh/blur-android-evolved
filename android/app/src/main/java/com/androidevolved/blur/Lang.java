@@ -240,6 +240,11 @@ final class Lang {
         add("Texturas comprimidas", "Compressed textures", "Texturas comprimidas");
         add("Automático · GPU si las soporta", "Automatic · GPU if supported", "Automático · GPU se suportar");
         add("Convertir en CPU · compatibilidad", "Convert on CPU · compatibility", "Converter na CPU · compatibilidade");
+        add("Detalle de texturas", "Texture detail", "Detalhe de texturas");
+        add("Automático · según la memoria", "Automatic · by memory", "Automático · conforme a memória");
+        add("Completo · original", "Full · original", "Completo · original");
+        add("Medio · ¼ de memoria de vídeo", "Medium · ¼ of the video memory", "Médio · ¼ da memória de vídeo");
+        add("Bajo · máximo ahorro de memoria", "Low · lowest memory use", "Baixo · máxima economia de memória");
         add("Mando Bluetooth/USB", "Bluetooth/USB gamepad", "Controle Bluetooth/USB");
         add("Como teclado · compatible", "As keyboard · compatible", "Como teclado · compatível");
         add("Joystick DirectInput · analógico, experimental", "DirectInput joystick · analog, experimental", "Joystick DirectInput · analógico, experimental");

@@ -7,6 +7,8 @@ void setD3D9HostWindow(ANativeWindow* window);
 void setD3D9RenderSize(unsigned width,unsigned height);
 // Launcher compatibility options; call before the game creates its device.
 void setD3D9Compatibility(bool cpuTextures,unsigned backBuffers);
+// Launcher texture detail: largest levels (0-2) CPU-decoded DXT textures leave out.
+void setD3D9TextureDetail(unsigned skip);
 /** Host bytes of the compressed copies kept for CPU-decoded DXT textures. */
 uint64_t d3d9CompressedShadowBytes();
 /** Bytes of those copies kept in the cache file instead. */

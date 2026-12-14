@@ -1,5 +1,6 @@
 package com.androidevolved.blur;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 
@@ -22,7 +23,7 @@ final class GameOptions {
 
     static final String RESOLUTION = "resolution", FPS = "fps", WIDESCREEN = "widescreen", LATENCY = "latency",
             TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", GAMEPAD = "gamepad",
-            ONLINE_LOGIN = "online_login";
+            ONLINE_LOGIN = "online_login", TEXTURE_DETAIL = "texture_detail";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "75",
@@ -45,6 +46,10 @@ final class GameOptions {
             new Option(TEXTURES, "Texturas comprimidas", "auto",
                     new String[] {"auto", "cpu"},
                     new String[] {"Automático · GPU si las soporta", "Convertir en CPU · compatibilidad"}),
+            new Option(TEXTURE_DETAIL, "Detalle de texturas", "auto",
+                    new String[] {"auto", "full", "half", "quarter"},
+                    new String[] {"Automático · según la memoria", "Completo · original",
+                            "Medio · ¼ de memoria de vídeo", "Bajo · máximo ahorro de memoria"}),
             new Option(GAMEPAD, "Mando Bluetooth/USB", "keys",
                     new String[] {"keys", "directinput"},
                     new String[] {"Como teclado · compatible", "Joystick DirectInput · analógico, experimental"}),
@@ -75,6 +80,24 @@ final class GameOptions {
 
     static void set(Context context, String key, String value) {
         prefs(context).edit().putString(key, value).apply();
+    }
+
+    /**
+     * Largest texture levels the GPU leaves out (0-2) for textures decoded on the CPU. Decoded DXT
+     * textures take four times the memory of the PC's: on a 3.7 GB Redmi Note 8 a race left 94 MB
+     * available and the game's memory in swap. Automatic leaves one level out below 6 GB of RAM.
+     */
+    static int textureLevelSkip(Context context) {
+        switch (get(context, TEXTURE_DETAIL)) {
+            case "full": return 0;
+            case "half": return 1;
+            case "quarter": return 2;
+            default:
+                ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+                ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+                if (manager != null) manager.getMemoryInfo(memory);
+                return memory.totalMem > 0 && memory.totalMem < 6L * 1024 * 1024 * 1024 ? 1 : 0;
+        }
     }
 
     static final String ONLINE_SERVER = "online_server", DEFAULT_ONLINE_SERVER = "eahub.eu";

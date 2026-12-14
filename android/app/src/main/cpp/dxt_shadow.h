@@ -46,6 +46,13 @@ inline ShadowStore shadowStore;
 struct CompressedTexture {
     static constexpr uint64_t none=~uint64_t{0};
     uint32_t format,width,height,levels,faces;
+    // Texture detail below full: the native (decoded) texture omits the `skip`
+    // largest levels, so guest level L is native level L-skip and levels under
+    // `skip` exist only as these compressed copies. The guest still sees the
+    // original size and level count.
+    uint32_t skip=0;
+    bool dropped(uint32_t level)const{return level<skip;}
+    uint32_t nativeLevel(uint32_t level)const{return level<skip?0:level-skip;}
     // A level's bytes are in memory only while it is locked (always, when the
     // cache file is unavailable); stored[] is its place in the file.
     std::vector<std::vector<uint8_t>> data;
