@@ -203,7 +203,15 @@ void soundDispatch(){
             // 0x147 omitted PRIMARY16BIT, SECONDARY16BIT and SECONDARYSTEREO.
             // A Windows DirectSound probe reports 0xF1F for the same formats.
             write32(out+4,0xf1f);write32(out+8,100);write32(out+12,200000);write32(out+16,1);ret(0,2);return;}
-        case 6:if(!windows.count(arg(1))||arg(2)<1||arg(2)>3){ret(0x80070057,3);return;}ret(0,3);return;
+        // SetCooperativeLevel(hwnd, level). Blur's audio engine (0x00547710) passes
+        // hwnd 0 (its window field is still empty then) and
+        // shuts itself down when this fails: menus and races were silent.
+        // The level only governs focus muting and primary-buffer formats on
+        // Windows; the AAudio stream mixes regardless, so any window is taken.
+        case 6:{if(arg(2)<1||arg(2)>4){ret(0x80070057,3);return;}
+            static unsigned logged=0;if(++logged<=4)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","DirectSound SetCooperativeLevel hwnd=%08x (%s) level=%u from %08x",
+                arg(1),windows.count(arg(1))?"known window":"not a guest window",arg(2),g_cur_func);
+            ret(0,3);return;}
         case 8:if(!arg(1)){ret(0x80004003,2);return;}write32(arg(1),4);ret(0,2);return; // Stereo speaker configuration.
         case 7:ret(0,1);return;                                    // Compact
         case 9:ret(0,2);return;                                    // SetSpeakerConfig: the device mixes to stereo

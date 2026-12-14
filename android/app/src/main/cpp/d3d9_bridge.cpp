@@ -254,7 +254,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         auto nativeReferences=object->Release();uint32_t references=--found->second.references;
         // Only the last guest reference: surfaces are fetched and released
         // every frame, and a log line per call showed up as frame-time spikes.
-        if(kind==5&&!references)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Surface Release object=%08x nativeRefs=%u",args[0],uint32_t(nativeReferences));
+        if(kind==5&&!references){static unsigned logged=0;if(++logged<=16)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Surface Release object=%08x nativeRefs=%u",args[0],uint32_t(nativeReferences));}
         if(!references){
             if(found->second.children)return uint32_t(nativeReferences);
             auto parent=found->second.parent;retireGuestObject(args[0]);
@@ -327,6 +327,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             auto original=static_cast<D3DFORMAT>(args[5]),format=nativeTextureFormat(device,original,args[4],D3DRTYPE_TEXTURE);IDirect3DTexture9* texture=nullptr;
             HRESULT status=device->CreateTexture(args[1],args[2],args[3],args[4],format,static_cast<D3DPOOL>(args[6]),&texture,nullptr);
             uint32_t address=SUCCEEDED(status)?wrap(texture,Kind::Texture):0;
+            if(args[4]&1){static unsigned logged=0;if(++logged<=96)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 render target texture %ux%u levels=%u usage=%08x format=%u status=%08x object=%08x",args[1],args[2],args[3],args[4],unsigned(original),uint32_t(status),address);}
             if(address&&format!=original){objects.at(address).compressed.texture=std::make_shared<CompressedTexture>(original,args[1],args[2],texture->GetLevelCount(),1);static unsigned fallbacks=0;
                 if(++fallbacks<=8||!(fallbacks&255))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","CPU DXT fallback texture %ux%u format=%u (%u so far)",args[1],args[2],original,fallbacks);}
             write(args[7],address);return status;}
