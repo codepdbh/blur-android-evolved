@@ -264,6 +264,12 @@ void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_p
 }
 void pollGuestNetwork();
 thread_local bool renderThread=false;
+void checkGuestSlice(){
+    auto now=std::chrono::steady_clock::now();
+    if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
+    auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
+    if(now-machine.acquired>=slice){pollGuestNetwork();if(machine.hasWaiters())yieldGuestMachine();}
+}
 void checkGuestProgress() {
     checkGuestThreadCancellation();
     while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
@@ -280,12 +286,20 @@ void checkGuestProgress() {
     // turn, and with 500 us slices the Underground 2 render thread spent 56%
     // of its wall time waiting to get the machine back (Redmi Note 8).
     static unsigned checkpoints=0;
-    if((++checkpoints&63u)==0){
-        auto now=std::chrono::steady_clock::now();
-        if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-        auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
-        if(now-machine.acquired>=slice){pollGuestNetwork();if(machine.hasWaiters())yieldGuestMachine();}
-    }
+    if((++checkpoints&63u)==0)checkGuestSlice();
+    if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
+}
+// Lifted loops call this every RECOMP_YIELD_EVERY (65536) back edges, already
+// milliseconds of work: the clock is read every time. Through
+// checkGuestProgress's 1-in-64 sampling a loop-bound thread held the machine
+// for 4M back edges between looks. Blur's audio DSP (thread 13, few imports)
+// ran hundreds of ms per turn against its 500 us slice and took 62% of the
+// machine in a race, leaving the render thread 27%.
+void checkGuestBackedge() {
+    checkGuestThreadCancellation();
+    while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
+    if(stopRequested.load())throw GuestStop("Guest execution cancelled");
+    checkGuestSlice();
     if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
 }
 constexpr uint32_t importBase = 0x7f000000u;
@@ -908,7 +922,7 @@ std::string connectGuestRuntime(const char* executable) {
 #else
         bootDeadline=std::chrono::steady_clock::now()+std::chrono::minutes(5);
 #endif
-        recomp_yield_hook=checkGuestProgress;
+        recomp_yield_hook=checkGuestBackedge;
         memory=std::make_unique<GuestMemory>();
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());

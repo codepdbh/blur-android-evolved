@@ -1,0 +1,160 @@
+From 37157047f34ed84c55746aed8aba72a2f07fbf9d Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:22:05 -0400
+Subject: [PATCH] lift: SSE registers in locals of the functions that use them
+ (local_xmm.py, RECOMP_XMM_OUT/IN in RECOMP_REGS_OUT/IN)
+
+---
+ runtime/recomp32/recomp_types.h |  18 +++++-
+ tools/lift/local_xmm.py         | 105 ++++++++++++++++++++++++++++++++
+ 2 files changed, 121 insertions(+), 2 deletions(-)
+ create mode 100644 tools/lift/local_xmm.py
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 95c0480..4e8dc4d 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -150,13 +150,27 @@ extern const uint32_t recomp_dispatch_count;
+ #define edi l_edi
+ #define ebp l_ebp
+ #define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
+-#define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp)
+-#define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp)
++#define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp, RECOMP_XMM_OUT())
++#define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp, RECOMP_XMM_IN())
++/* SSE registers the same way, for the functions that use them. A body
++ * rewritten by tools/lift/local_xmm.py names l_xmm[n] instead of g_xmm[n],
++ * declares the array with RECOMP_XMM_LOCALS and defines RECOMP_XMM_OUT/IN
++ * just before itself (one assignment per register it touches), restoring the
++ * no-op defaults below just after. RECOMP_REGS_OUT/IN expand them at each use,
++ * so calls, tail calls, yields and returns carry the SSE state too. MSVC
++ * compiled float code to scalar SSE, and a global array written next to guest
++ * stores had to go through memory for every movss/mulss. */
++#define RECOMP_XMM_LOCALS V128 l_xmm[8]; RECOMP_XMM_IN();
+ #else
+ #define RECOMP_REGS_LOCALS
+ #define RECOMP_REGS_OUT() ((void)0)
+ #define RECOMP_REGS_IN() ((void)0)
++/* Global registers: a rewritten body's l_xmm is the global array itself. */
++#define l_xmm g_xmm
++#define RECOMP_XMM_LOCALS
+ #endif
++#define RECOMP_XMM_OUT() ((void)0)
++#define RECOMP_XMM_IN() ((void)0)
+ /* The one way out of a lifted function body: the registers go back to the
+  * globals first when they are locals. */
+ #define RECOMP_RETURN() do { RECOMP_REGS_OUT(); return; } while (0)
+diff --git a/tools/lift/local_xmm.py b/tools/lift/local_xmm.py
+new file mode 100644
+index 0000000..a0efb92
+--- /dev/null
++++ b/tools/lift/local_xmm.py
+@@ -0,0 +1,105 @@
++#!/usr/bin/env python3
++"""Keep the SSE registers of each lifted function in locals.
++
++    local_xmm.py <file.c | directory> ...     rewrite generated files in place
++
++lift32 names the eight SSE registers g_xmm[0..7], one global array. Under
++RECOMP_LOCAL_REGS the general registers already live in locals; the SSE ones
++did not, so every guest store (which may alias any global) forced the array
++back to memory: a movss/mulss/addss chain became loads and stores of 16-byte
++globals. Here every function that touches g_xmm[n] gets
++
++    #define RECOMP_XMM_OUT() (g_xmm[n] = l_xmm[n], ...)   registers it uses
++    #define RECOMP_XMM_IN()  (l_xmm[n] = g_xmm[n], ...)
++    void sub_X(void) { ... RECOMP_REGS_LOCALS RECOMP_XMM_LOCALS ... l_xmm[n] ... }
++    (defaults restored)
++
++and recomp_types.h runs RECOMP_XMM_OUT/IN inside RECOMP_REGS_OUT/IN, which
++every call, tail call, yield, hook and return already passes. Registers the
++function never names stay in the globals untouched. Without RECOMP_LOCAL_REGS
++l_xmm is #defined to g_xmm and the sync macros never expand, so the rewritten
++file means exactly what it did before.
++
++A function is left alone when it names g_xmm other than as g_xmm[<digit>]
++or has no RECOMP_REGS_LOCALS line. Rewriting is idempotent.
++"""
++import os
++import re
++import sys
++
++_START = re.compile(r'^void (\w+)\(void\) \{$', re.M)
++_USE = re.compile(r'\bg_xmm\[([0-7])\]')
++_ANY = re.compile(r'\bg_xmm\b')
++_LOCALS = '    RECOMP_REGS_LOCALS\n'
++_DEFAULTS = ('#undef RECOMP_XMM_OUT\n#undef RECOMP_XMM_IN\n'
++             '#define RECOMP_XMM_OUT() ((void)0)\n#define RECOMP_XMM_IN() ((void)0)\n')
++
++
++def rewrite_function(text: str) -> str:
++    """One function, from its `void sub_X(void) {` line to its closing `}`."""
++    used = sorted({int(n) for n in _USE.findall(text)})
++    if not used or len(_ANY.findall(text)) != len(_USE.findall(text)) or _LOCALS not in text:
++        return text
++    body = _USE.sub(lambda m: f'l_xmm[{m.group(1)}]', text)
++    body = body.replace(_LOCALS, _LOCALS + '    RECOMP_XMM_LOCALS\n', 1)
++    out = ', '.join(f'g_xmm[{n}] = l_xmm[{n}]' for n in used)
++    inn = ', '.join(f'l_xmm[{n}] = g_xmm[{n}]' for n in used)
++    return ('#undef RECOMP_XMM_OUT\n#undef RECOMP_XMM_IN\n'
++            f'#define RECOMP_XMM_OUT() ({out})\n#define RECOMP_XMM_IN() ({inn})\n'
++            + body + '\n' + _DEFAULTS)
++
++
++def rewrite(source: str) -> str:
++    """Every top-level lifted function in a generated C file."""
++    if 'RECOMP_XMM_LOCALS' in source:
++        return source
++    out, pos = [], 0
++    for m in _START.finditer(source):
++        if m.start() < pos:
++            continue
++        end = source.find('\n}\n', m.end())
++        end = len(source) if end < 0 else end + 2      # through the closing brace
++        out.append(source[pos:m.start()])
++        out.append(rewrite_function(source[m.start():end]))
++        pos = end
++    out.append(source[pos:])
++    return ''.join(out)
++
++
++def _files(paths):
++    for p in paths:
++        if os.path.isdir(p):
++            for name in sorted(os.listdir(p)):
++                if name.endswith('.c'):
++                    yield os.path.join(p, name)
++        else:
++            yield p
++
++
++def _selftest():
++    src = ('void sub_00401000(void) {\n    RECOMP_REGS_LOCALS\n    RECOMP_ENTER(0x00401000u);\n'
++           '    g_xmm[0] = g_xmm[3];\n    RECOMP_RETURN();\n}\n\n'
++           'void sub_00401010(void) {\n    RECOMP_REGS_LOCALS\n    eax = 1;\n}\n')
++    out = rewrite(src)
++    assert '#define RECOMP_XMM_OUT() (g_xmm[0] = l_xmm[0], g_xmm[3] = l_xmm[3])' in out, out
++    assert '    RECOMP_REGS_LOCALS\n    RECOMP_XMM_LOCALS\n' in out, out
++    assert 'l_xmm[0] = l_xmm[3];' in out, out
++    assert out.count('RECOMP_XMM_LOCALS') == 1, out             # the second function untouched
++    assert out.index('#define RECOMP_XMM_OUT() ((void)0)') < out.index('sub_00401010'), out
++    assert rewrite(out) == out                                   # idempotent
++    odd = 'void sub_00401020(void) {\n    RECOMP_REGS_LOCALS\n    f(g_xmm);\n    g_xmm[1] = g_xmm[2];\n}\n'
++    assert rewrite(odd) == odd
++
++
++if __name__ == '__main__':
++    _selftest()
++    changed = 0
++    for path in _files(sys.argv[1:]):
++        with open(path, encoding='utf-8', newline='') as fh:
++            src = fh.read()
++        new = rewrite(src)
++        if new != src:
++            with open(path, 'w', encoding='utf-8', newline='') as fh:
++                fh.write(new)
++            changed += 1
++    print(f'local_xmm: {changed} file(s) rewritten')
+-- 
+2.54.0.windows.1
+
