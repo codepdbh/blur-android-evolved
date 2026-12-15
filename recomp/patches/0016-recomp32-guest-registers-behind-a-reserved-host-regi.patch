@@ -1,0 +1,330 @@
+From b27ce155d02564319ad61c463082bca1f0b53365 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:28:30 -0400
+Subject: [PATCH] recomp32: guest registers behind a reserved host register and
+ a constant memory base
+
+RECOMP_CPU_REG / RECOMP_MEM_BASE (optional): each guest thread keeps its register
+file behind x28, so lifted code needs no global lock and no TLS lookup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_simd.h  |   5 ++
+ runtime/recomp32/recomp_types.h | 148 ++++++++++++++++++++++++++++----
+ 2 files changed, 135 insertions(+), 18 deletions(-)
+
+diff --git a/runtime/recomp32/recomp_simd.h b/runtime/recomp32/recomp_simd.h
+index 635aab5..5902954 100644
+--- a/runtime/recomp32/recomp_simd.h
++++ b/runtime/recomp32/recomp_simd.h
+@@ -27,6 +27,8 @@
+ #endif
+ #endif
+ 
++#ifndef RECOMP_V128_DEFINED   /* recomp_types.h needs it first for recomp_cpu_t */
++#define RECOMP_V128_DEFINED
+ typedef union {
+     float    f32[4];
+     double   f64[2];
+@@ -39,9 +41,12 @@ typedef union {
+     uint64_t u64[2];
+     int64_t  i64[2];
+ } V128;
++#endif
+ 
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS V128     g_xmm[8];
+ extern RECOMP_TLS uint32_t g_mxcsr;          /* only the rounding field (bits 13-14) is honoured */
++#endif
+ 
+ static inline V128 v128_q(uint64_t q) { V128 v; v.u64[0] = q; v.u64[1] = 0; return v; }
+ static inline V128 v128_d(uint32_t d) { V128 v; memset(&v, 0, sizeof v); v.u32[0] = d; return v; }
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 4e8dc4d..085a55d 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -36,10 +36,82 @@
+  * game whose job system spin-waits across worker threads crawls (Blur: about
+  * one frame per second in a race). Every translation unit of a program --
+  * lifted code and runtime -- must agree on this macro. */
+-#ifdef RECOMP_THREADED
+-#ifdef RECOMP_X87_WINDOW
+-#error "RECOMP_THREADED and RECOMP_X87_WINDOW cannot be combined"
++/* RECOMP_CPU_REG (with RECOMP_THREADED, GCC/Clang): the register file is one
++ * struct per guest thread, and a host register reserved for the whole program
++ * points at it, e.g. -ffixed-x28 -DRECOMP_CPU_REG=\"x28\" on ARM64. A library
++ * loaded with dlopen pays a TLS-descriptor call for every thread-local access,
++ * at every lifted call boundary; here it is one load or store from x28. Host
++ * code compiled without the flag preserves the register (callee-saved), so it
++ * stays valid across native calls. The runtime sets it when a guest thread
++ * starts and must restore the host's value before returning to the host. The
++ * x87 window lives in the struct too, so this mode combines with it. */
++#ifdef RECOMP_CPU_REG
++#ifndef RECOMP_THREADED
++#error "RECOMP_CPU_REG needs RECOMP_THREADED"
+ #endif
++#define RECOMP_V128_DEFINED
++typedef union {
++    float    f32[4];
++    double   f64[2];
++    uint8_t  u8[16];
++    int8_t   i8[16];
++    uint16_t u16[8];
++    int16_t  i16[8];
++    uint32_t u32[4];
++    int32_t  i32[4];
++    uint64_t u64[2];
++    int64_t  i64[2];
++} V128;
++#define RECOMP_X87_SLOTS 256
++/* Field names differ from the register names, which generated code redefines. */
++typedef struct {
++    uint32_t r_ax, r_cx, r_dx, r_bx, r_sp, r_si, r_di, r_bp;
++    uint32_t f_k, f_a, f_b, f_cf;
++    uint32_t m_fs, m_gs, m_func, m_backedges;
++    V128     v_xmm[8];
++    uint64_t v_mm[8];
++    int32_t  x_top, x_sp;
++    uint32_t v_mxcsr;
++    uint16_t x_cw, s_cs, s_ds, s_es, s_fs, s_gs, s_ss;
++    uint32_t h_import;      /* host's use: the native entry being called */
++    uint32_t h_thread;      /* host's use: guest thread id */
++    void    *h_host;        /* host's use */
++    double   x_st[RECOMP_X87_SLOTS];
++    int64_t  x_i64[RECOMP_X87_SLOTS];
++} recomp_cpu_t;
++register recomp_cpu_t *recomp_cpu __asm__(RECOMP_CPU_REG);
++#define g_eax (recomp_cpu->r_ax)
++#define g_ecx (recomp_cpu->r_cx)
++#define g_edx (recomp_cpu->r_dx)
++#define g_ebx (recomp_cpu->r_bx)
++#define g_esp (recomp_cpu->r_sp)
++#define g_esi (recomp_cpu->r_si)
++#define g_edi (recomp_cpu->r_di)
++#define g_ebp (recomp_cpu->r_bp)
++#define g_flag_k  (recomp_cpu->f_k)
++#define g_flag_a  (recomp_cpu->f_a)
++#define g_flag_b  (recomp_cpu->f_b)
++#define g_flag_cf (recomp_cpu->f_cf)
++#define g_fs_base (recomp_cpu->m_fs)
++#define g_gs_base (recomp_cpu->m_gs)
++#define g_cur_func (recomp_cpu->m_func)
++#define g_backedges (recomp_cpu->m_backedges)
++#define g_xmm (recomp_cpu->v_xmm)
++#define g_mm (recomp_cpu->v_mm)
++#define g_mxcsr (recomp_cpu->v_mxcsr)
++#define g_fp_top (recomp_cpu->x_top)
++#define g_fp_sp (recomp_cpu->x_sp)
++#define g_fpu_cw (recomp_cpu->x_cw)
++#define g_st_win (recomp_cpu->x_st)
++#define g_st_i64_win (recomp_cpu->x_i64)
++#define g_seg_cs (recomp_cpu->s_cs)
++#define g_seg_ds (recomp_cpu->s_ds)
++#define g_seg_es (recomp_cpu->s_es)
++#define g_seg_fs (recomp_cpu->s_fs)
++#define g_seg_gs (recomp_cpu->s_gs)
++#define g_seg_ss (recomp_cpu->s_ss)
++#elif defined(RECOMP_THREADED) && defined(RECOMP_X87_WINDOW)
++#error "RECOMP_THREADED and RECOMP_X87_WINDOW need RECOMP_CPU_REG to be combined"
+ #endif
+ #ifndef RECOMP_TLS
+ #ifdef RECOMP_THREADED
+@@ -53,6 +125,7 @@
+ #endif
+ #endif
+ 
++#ifndef RECOMP_CPU_REG
+ /* Volatile (caller-saved) registers */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ 
+@@ -63,6 +136,7 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+  * Real x86 has one ebp; FPO functions that never touch it simply pass the
+  * caller's through, which is exactly the behaviour we want. */
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
++#endif
+ 
+ /* The x87 FPU stack is GLOBAL (8 shared registers), not per-function: helpers
+  * like __ftol receive their argument on the FPU stack from the caller, and the
+@@ -75,6 +149,7 @@ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+  * stay usable as arrays: g_st[i] is ST(i). Every translation unit of a program
+  * (lifted code and runtime) must agree on this macro; the header defines the
+  * storage (weak), so a runtime must not define g_st itself. */
++#ifndef RECOMP_CPU_REG
+ #define RECOMP_X87_SLOTS 256
+ #if defined(_MSC_VER)
+ #define RECOMP_X87_DATA __declspec(selectany)
+@@ -84,13 +159,16 @@ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+ RECOMP_X87_DATA double  g_st_win[RECOMP_X87_SLOTS];
+ RECOMP_X87_DATA int64_t g_st_i64_win[RECOMP_X87_SLOTS];
+ RECOMP_X87_DATA int     g_fp_sp = RECOMP_X87_SLOTS / 2;
++#endif
+ #define g_st     (g_st_win + g_fp_sp)
+ #define g_st_i64 (g_st_i64_win + g_fp_sp)
+ #else
+ extern RECOMP_TLS double   g_st[8];
+ #endif
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS int      g_fp_top;
+ extern RECOMP_TLS uint16_t g_fpu_cw;
++#endif
+ 
+ /* The arithmetic flags a function RETURNS with. The lazy flag state is local
+  * to each lifted function, but assembly and the CRT return results in flags:
+@@ -105,7 +183,9 @@ extern RECOMP_TLS uint16_t g_fpu_cw;
+ #else
+ #define RECOMP_WEAK __attribute__((weak))
+ #endif
+-#ifdef RECOMP_THREADED
++#if defined(RECOMP_CPU_REG)
++/* in recomp_cpu_t */
++#elif defined(RECOMP_THREADED)
+ extern RECOMP_TLS uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;   /* defined by the runtime */
+ #else
+ RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+@@ -114,7 +194,9 @@ RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+ #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
+ 
+ /* Segment registers (flat mode Win32 - effectively unused) */
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
++#endif
+ 
+ /* Function pointer type for recompiled functions */
+ typedef void (*recomp_func_t)(void);
+@@ -231,6 +313,10 @@ extern ptrdiff_t g_mem_base;
+ /* Guest VAs ARE host addresses (a 32-bit host mapping each module at its own
+  * base): nothing to add, and no global to reload on every access. */
+ #define ADDR(va)     ((uintptr_t)(uint32_t)(va))
++#elif defined(RECOMP_MEM_BASE)
++/* The host maps guest memory at this fixed address: no global to reload after
++ * every guest store (which could alias it). */
++#define ADDR(va)     ((uintptr_t)RECOMP_MEM_BASE + (uint32_t)(va))
+ #else
+ #define ADDR(va)     ((uintptr_t)(uint32_t)(va) + g_mem_base)
+ #endif
+@@ -238,8 +324,10 @@ extern ptrdiff_t g_mem_base;
+ /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
+  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,
+  * so the runtime points g_fs_base at a simulated TIB (VA). cs/ds/es/ss are flat. */
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS uint32_t g_fs_base;
+ extern RECOMP_TLS uint32_t g_gs_base;
++#endif
+ #define FS_BASE  g_fs_base
+ #define GS_BASE  g_gs_base
+ 
+@@ -298,12 +386,25 @@ static inline void recomp_locked_begin(uint32_t a) {
+ }
+ static inline void recomp_locked_end(uint32_t a) { _InterlockedExchange(&g_recomp_stripes[(a >> 3) & 63], 0); }
+ #else
+-extern volatile int g_recomp_stripes[64];
++/* One stripe per 64-byte line, so unrelated locks do not share one. The
++ * holder may be descheduled between the two, so a long spin yields. */
++#define RECOMP_STRIPE(a) (&g_recomp_stripes[(((a) >> 3) & 63) << 4])
++extern volatile int g_recomp_stripes[64 << 4];
++extern int sched_yield(void);
+ static inline void recomp_locked_begin(uint32_t a) {
+-    volatile int* l = &g_recomp_stripes[(a >> 3) & 63];
+-    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) while (*l) { }
++    volatile int* l = RECOMP_STRIPE(a);
++    unsigned spins = 0;
++    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE))
++        while (*l) if (++spins > 400) sched_yield();
++    /* A locked instruction is a full barrier on x86, where plain stores are
++     * ordered too: code publishes data with plain stores and then one of
++     * these, or takes a lock with one and then reads what it protects. */
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++}
++static inline void recomp_locked_end(uint32_t a) {
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    __atomic_store_n(RECOMP_STRIPE(a), 0, __ATOMIC_RELEASE);
+ }
+-static inline void recomp_locked_end(uint32_t a) { __atomic_store_n(&g_recomp_stripes[(a >> 3) & 63], 0, __ATOMIC_RELEASE); }
+ #endif
+ static inline uint32_t recomp_xchg32(uint32_t a, uint32_t v) { recomp_locked_begin(a); uint32_t o = MEM32(a); MEM32(a) = v; recomp_locked_end(a); return o; }
+ static inline uint32_t recomp_xchg16(uint32_t a, uint32_t v) { recomp_locked_begin(a); uint32_t o = MEM16(a); MEM16(a) = (uint16_t)v; recomp_locked_end(a); return o; }
+@@ -851,7 +952,9 @@ static inline uint32_t recomp_eflags_setcf(uint32_t kind, uint32_t a, uint32_t b
+  * wants them thread-local instead.
+  * ============================================================ */
+ 
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS uint64_t g_mm[8];
++#endif
+ 
+ #define MM_W(v, i)  ((int16_t)((uint64_t)(v) >> ((i) * 16)))
+ #define MM_D(v, i)  ((int32_t)((uint64_t)(v) >> ((i) * 32)))
+@@ -1181,7 +1284,9 @@ static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_v
+ 
+ /* The VA of the function currently executing (see RECOMP_ENTER below); an
+  * unresolved dispatch is far more useful with its caller named. */
++#ifndef RECOMP_CPU_REG
+ extern RECOMP_TLS uint32_t g_cur_func;
++#endif
+ 
+ /* ICALL trace ring buffer for crash diagnostics.
+  *
+@@ -1200,6 +1305,18 @@ extern uint32_t g_icall_trace[ICALL_TRACE_SIZE];
+ extern uint32_t g_icall_from[ICALL_TRACE_SIZE];
+ extern uint32_t g_icall_trace_idx;
+ extern uint32_t g_icall_count;
++/* RECOMP_NO_ICALL_TRACE: guest threads on several cores would fight over the
++ * ring's cache lines at every indirect call. */
++#ifdef RECOMP_NO_ICALL_TRACE
++#define RECOMP_ICALL_RECORD(va) ((void)0)
++#else
++#define RECOMP_ICALL_RECORD(va) do { \
++    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = (va); \
++    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
++    g_icall_trace_idx++; \
++    g_icall_count++; \
++} while (0)
++#endif
+ 
+ /* Lookup functions */
+ recomp_func_t recomp_lookup(uint32_t va);          /* binary search in dispatch table */
+@@ -1251,10 +1368,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ /* Indirect call through dispatch */
+ #define RECOMP_ICALL(target_va) do { \
+     uint32_t _va = (uint32_t)(target_va); \
+-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
+-    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
+-    g_icall_trace_idx++; \
+-    g_icall_count++; \
++    RECOMP_ICALL_RECORD(_va); \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+     if (!_fn) _fn = recomp_lookup(_va); \
+     if (!_fn) _fn = recomp_lookup_import(_va); \
+@@ -1279,10 +1393,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ /* Indirect tail call (jmp through dispatch) */
+ #define RECOMP_ITAIL(target_va) do { \
+     uint32_t _va = (uint32_t)(target_va); \
+-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
+-    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
+-    g_icall_trace_idx++; \
+-    g_icall_count++; \
++    RECOMP_ICALL_RECORD(_va); \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+     if (!_fn) _fn = recomp_lookup(_va); \
+     if (!_fn) _fn = recomp_lookup_import(_va); \
+@@ -1302,7 +1413,6 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ /* Always-on: the VA of the function currently executing. A plain global store
+  * (no call), so unlike the ring tracer below it doesn't force register reloads --
+  * useful for pinning a crash to a function without perturbing codegen. */
+-extern RECOMP_TLS uint32_t g_cur_func;
+ 
+ /* RECOMP_NATIVE_RANGE (bisection aid, see docs/HYBRID.md): a lifted function
+  * whose VA lies in [g_native_lo, g_native_hi) runs the ORIGINAL machine code
+@@ -1338,7 +1448,9 @@ void recomp_trace_enter(uint32_t va);
+  * all a native call does. The counter is global and unsynchronised on purpose:
+  * only the thread holding the machine runs lifted code. */
+ RECOMP_WEAK void (*recomp_yield_hook)(void);
+-#ifdef RECOMP_THREADED
++#if defined(RECOMP_CPU_REG)
++/* in recomp_cpu_t */
++#elif defined(RECOMP_THREADED)
+ extern RECOMP_TLS uint32_t g_backedges;   /* defined by the runtime */
+ #else
+ RECOMP_WEAK uint32_t g_backedges;
+-- 
+2.54.0.windows.1
+

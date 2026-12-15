@@ -8,7 +8,7 @@ struct Receive {
 };
 std::map<uint32_t,Receive> receives;
 std::map<uint32_t,uint32_t> completedFlags;
-void signal(uint32_t event){auto found=eventHandles.find(event&~1u);if(found!=eventHandles.end())found->second->signaled=true;}
+void signal(uint32_t event){auto found=eventHandles.find(event&~1u);if(found!=eventHandles.end()){found->second->signaled=true;signalGuestObject(found->second.get());}}
 void complete(const Receive& op,uint32_t error,uint32_t bytes,uint32_t flags){
     write32(op.overlapped,error);write32(op.overlapped+4,bytes);
     completedFlags[op.overlapped]=flags;
@@ -40,6 +40,7 @@ void cancelReceives(uint32_t socket){
     for(auto it=receives.begin();it!=receives.end();)if(it->second.socket==socket){complete(it->second,995,0,0);it=receives.erase(it);}else ++it;
 }
 }
+bool guestReceivesPending(){return !net::receives.empty();}
 void pollGuestNetwork(){
     for(auto it=net::receives.begin();it!=net::receives.end();){
         uint32_t bytes=0,flags=0,error=0;
@@ -188,7 +189,7 @@ void testGuestNetwork(){
             uint32_t closing=closeFirst?event:secondEvent,result=0,waitError=0;
             bool closed=false;std::exception_ptr failure;
             std::thread closer([&]{
-                std::unique_lock<MachineMutex> lease(machine);
+                std::unique_lock<MachineMutex> lease(machine);GuestCpuScope cpu(9001);State fresh;fresh.load();
                 try{closed=invoke(wsaCloseEvent,{closing})==1;survivor->signaled=true;}
                 catch(...){failure=std::current_exception();}
             });

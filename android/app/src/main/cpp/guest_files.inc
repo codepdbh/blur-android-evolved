@@ -84,22 +84,24 @@ void readFile(){
         // Windows fails it with ERROR_HANDLE_EOF.
         uint64_t offset=uint64_t(read32(overlapped+8))|(uint64_t(read32(overlapped+12))<<32);
         auto* target=static_cast<uint8_t*>(ptr(arg(1),arg(2)));uint32_t total=0;
-        while(total<arg(2)){
-            ssize_t count=::pread(file->second,target+total,arg(2)-total,off_t(offset+total));
-            if(count<0){if(errno==EINTR)continue;lastError=fileError();ret(0,5);return;}
+        const int descriptor=file->second;const uint32_t wanted=arg(2);int failure=0;
+        {MachineReleased parallel;while(total<wanted){
+            ssize_t count=::pread(descriptor,target+total,wanted-total,off_t(offset+total));
+            if(count<0){if(errno==EINTR)continue;failure=errno;break;}
             if(!count)break;
             total+=uint32_t(count);
-        }
+        }}
+        if(failure){errno=failure;lastError=fileError();ret(0,5);return;}
         // A handle opened without FILE_FLAG_OVERLAPPED (Blur's paks: NO_BUFFERING
         // only) still takes an OVERLAPPED for its offset, and Windows then leaves
         // the file pointer after the bytes read; a later plain ReadFile continues there.
-        ::lseek(file->second,off_t(offset+total),SEEK_SET);
-        {static unsigned logged=0;if(++logged<=400||logged%50==0){uint32_t h=2166136261u;for(uint32_t i=0;i<total;++i)h=(h^target[i])*16777619u;
+        ::lseek(descriptor,off_t(offset+total),SEEK_SET);
+        {static unsigned logged=0;if(++logged<=400||logged%50==0){
             char link[64],name[512]={};std::snprintf(link,sizeof link,"/proc/self/fd/%d",file->second);
             ssize_t length=::readlink(link,name,sizeof name-1);const char* base=length>0?std::strrchr(name,'/'):nullptr;
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","READ #%u t%u %s @%llu n=%u got=%u fnv=%08x",logged,guestThreadId,base?base+1:"?",(unsigned long long)offset,unsigned(arg(2)),total,h);}}
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","READ #%u t%u %s @%llu n=%u got=%u",logged,guestThreadId,base?base+1:"?",(unsigned long long)offset,unsigned(arg(2)),total);}}
         write32(overlapped,total||!arg(2)?0u:0xC0000011u);write32(overlapped+4,total);   // STATUS_SUCCESS / STATUS_END_OF_FILE
-        if(uint32_t event=read32(overlapped+16)){auto e=eventHandles.find(event);if(e!=eventHandles.end())e->second->signaled=true;}
+        if(uint32_t event=read32(overlapped+16)){auto e=eventHandles.find(event);if(e!=eventHandles.end()){e->second->signaled=true;signalGuestObject(e->second.get());}}
         if(arg(3))write32(arg(3),total);
         if(!total&&arg(2)){lastError=38;ret(0,5);return;}   // ERROR_HANDLE_EOF
         lastError=0;ret(1,5);return;
@@ -119,10 +121,10 @@ void readFile(){
     // Reads that stop before the end of the file, for crash reports where the game
     // then walked data it did not get (MW intro cinematics on a Moto g54, U2 0x5811C0).
     // Reading past the end, which the games do all the time, is not logged.
-    {static unsigned logged=0;if(++logged<=400||logged%50==0){uint32_t h=2166136261u;for(uint32_t i=0;i<total;++i)h=(h^target[i])*16777619u;
+    {static unsigned logged=0;if(++logged<=400||logged%50==0){
         char link[64],name[512]={};std::snprintf(link,sizeof link,"/proc/self/fd/%d",file->second);
         ssize_t length=::readlink(link,name,sizeof name-1);const char* base=length>0?std::strrchr(name,'/'):nullptr;
-        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","READ #%u t%u %s @%lld n=%u got=%u fnv=%08x (plain)",logged,guestThreadId,base?base+1:"?",(long long)start,unsigned(arg(2)),total,h);}}
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","READ #%u t%u %s @%lld n=%u got=%u (plain)",logged,guestThreadId,base?base+1:"?",(long long)start,unsigned(arg(2)),total);}}
     struct stat status{};
     if(total<arg(2)&&!fstat(file->second,&status)&&start>=0&&total<uint64_t(status.st_size>start?status.st_size-start:0)){static unsigned logged=0;
         if(++logged<=24){char link[64],name[512]={};std::snprintf(link,sizeof link,"/proc/self/fd/%d",file->second);

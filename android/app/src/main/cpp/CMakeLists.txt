@@ -87,7 +87,15 @@ target_include_directories(nfs_guest PRIVATE "${NFS_ROOT}/runtime/common" "${PCR
 # RECOMP_X87_WINDOW: the x87 stack is a sliding window (push/pop move one
 # index instead of shifting 16 values). Every unit of the library must agree,
 # so blur_android (runtime, overrides, widescreen) defines it too.
-target_compile_definitions(nfs_guest PRIVATE RECOMP_STRICT_ICALL RECOMP_LOCAL_REGS RECOMP_X87_WINDOW "RECOMP_MEM_QUAL=")
+# RECOMP_CPU_REG: guest threads run in parallel, each with its register file
+# behind x28, which the lifted code and the runtime reserve (-ffixed-x28).
+# RECOMP_MEM_BASE: guest memory is mapped at this fixed host address.
+if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "The parallel guest runtime reserves an ARM64 register: arm64-v8a only")
+endif()
+set(BLUR_GUEST_ABI RECOMP_STRICT_ICALL RECOMP_X87_WINDOW RECOMP_THREADED "RECOMP_CPU_REG=\"x28\"" RECOMP_MEM_BASE=0x2000000000 RECOMP_NO_ICALL_TRACE)
+target_compile_definitions(nfs_guest PRIVATE ${BLUR_GUEST_ABI} RECOMP_LOCAL_REGS "RECOMP_MEM_QUAL=")
+target_compile_options(nfs_guest PRIVATE -ffixed-x28)
 # Optimize the ARM64 game while avoiding aliasing assumptions in x86 accesses;
 # retain unwind tables so unsupported HLE paths can exit to the host cleanly.
 target_compile_options(nfs_guest PRIVATE -O2 -w -fwrapv -fno-strict-aliasing -fexceptions -ffp-contract=off
@@ -121,7 +129,8 @@ add_library(blur_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulka
 target_include_directories(blur_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(blur_android PRIVATE "${NFS_ROOT}/runtime/common" "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFSU2_ROOT}/src/runtime")
-target_compile_definitions(blur_android PRIVATE RECOMP_STRICT_ICALL RECOMP_X87_WINDOW)
+target_compile_definitions(blur_android PRIVATE ${BLUR_GUEST_ABI})
+target_compile_options(blur_android PRIVATE -ffixed-x28)
 target_compile_features(blur_android PRIVATE cxx_std_17)
 target_compile_definitions(blur_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(blur_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)

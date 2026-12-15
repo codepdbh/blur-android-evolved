@@ -5,8 +5,6 @@ uint32_t processErrorMode{};
 void setErrorMode(){uint32_t old=processErrorMode;processErrorMode=arg(0);ret(old,1);}
 std::array<bool,1088> tlsUsed{};
 thread_local std::array<uint32_t,1088> tlsValues{};
-std::map<uint32_t,std::shared_ptr<std::recursive_mutex>> criticalSections;
-std::map<uint32_t,bool> pendingCriticalDeletes;
 uint32_t ansiString(const std::string& value) {
     auto address=allocate(static_cast<uint32_t>(value.size()+1));
     std::memcpy(ptr(address,value.size()+1),value.c_str(),value.size()+1); return address;
@@ -34,70 +32,68 @@ void tlsAlloc() {
 void tlsFree() { uint32_t i=arg(0); bool ok=i<tlsUsed.size() && tlsUsed[i]; if(ok){tlsUsed[i]=false; tlsValues[i]=0;} else lastError=87; ret(ok,1); }
 void tlsGet() {uint32_t i=arg(0); if(i>=tlsUsed.size()||!tlsUsed[i]){lastError=87;ret(0,1);}else{lastError=0;ret(tlsValues[i],1);}}
 void tlsSet() {uint32_t i=arg(0); if(i>=tlsUsed.size()||!tlsUsed[i]){lastError=87;ret(0,2);}else{tlsValues[i]=arg(1);ret(1,2);}}
+// Critical sections live in the guest's own CRITICAL_SECTION, as on Windows:
+// LockCount +4 (-1 = free), RecursionCount +8, OwningThread +12, and the
+// LockSemaphore word +16 as a futex (0 free, 1 locked, 2 locked with waiters).
+// No host object means no table to look up and no machine lock on this very hot
+// path, and a structure copied or zeroed by the game behaves as Windows' does.
+uint32_t* guestWord(uint32_t va){return static_cast<uint32_t*>(ptr(va,4));}
+long guestFutex(uint32_t* word,int operation,uint32_t value,const timespec* timeout=nullptr){
+    return ::syscall(SYS_futex,word,operation|FUTEX_PRIVATE_FLAG,value,timeout,nullptr,0);
+}
 void initCritical(uint32_t address,uint32_t spin) {
-    if(criticalSections.count(address)&&read32(address+8))throw GuestStop("Reinitializing active critical section");
-    pendingCriticalDeletes.erase(address);
-    criticalSections[address]=std::make_shared<std::recursive_mutex>();
     std::memset(ptr(address,24),0,24); write32(address+4,UINT32_MAX); write32(address+20,spin);
 }
 void initializeCritical() {initCritical(arg(0),0);ret(0,1);}
 void initializeCriticalSpin() {initCritical(arg(0),arg(1));ret(1,2);}
+bool tryCritical(uint32_t address){
+    const uint32_t me=guestThread();
+    if(__atomic_load_n(guestWord(address+12),__ATOMIC_RELAXED)==me){
+        uint32_t count=read32(address+8)+1;write32(address+8,count);write32(address+4,count-1);return true;
+    }
+    uint32_t free=0;
+    if(!__atomic_compare_exchange_n(guestWord(address+16),&free,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return false;
+    __atomic_store_n(guestWord(address+12),me,__ATOMIC_RELAXED);write32(address+8,1);write32(address+4,0);return true;
+}
 void enterCritical() {
-    uint32_t address=arg(0); auto cs=criticalSections.find(address);
-    if(cs==criticalSections.end()){
-        // A CRITICAL_SECTION copied by value after InitializeCriticalSection keeps
-        // its state in the struct, and Windows accepts it: LockCount -1 (unlocked),
-        // no recursion, no owner. Adopt exactly that; anything else is a real bug.
-        if(read32(address+4)==UINT32_MAX&&read32(address+8)==0&&read32(address+12)==0){
-            static unsigned adopted=0;
-            if(++adopted<=8)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Adopting copied critical section %08x from %08x",address,g_cur_func);
-            criticalSections[address]=std::make_shared<std::recursive_mutex>();
-            cs=criticalSections.find(address);
-        }else{
-            std::ostringstream dump;for(unsigned i=0;i<24;i+=4)dump<<' '<<hex(read32(address+i));
-            throw GuestStop("EnterCriticalSection without initialization: "+hex(address)+" from "+hex(g_cur_func)+" words"+dump.str());
+    uint32_t address=arg(0);
+    if(!tryCritical(address)){
+        uint32_t* word=guestWord(address+16);bool taken=false;
+        // Most are held for well under a microsecond: look again before sleeping.
+        for(unsigned spins=0;spins<200&&!taken;++spins){
+            cpuRelax();
+            if(!__atomic_load_n(word,__ATOMIC_RELAXED))taken=tryCritical(address);
+        }
+        if(!taken){
+            WaitScope scope("EnterCriticalSection",address);
+            while(__atomic_exchange_n(word,2u,__ATOMIC_ACQUIRE)){
+                const timespec slice{0,50000000};
+                guestFutex(word,FUTEX_WAIT,2,&slice);checkGuestProgress();
+            }
+            __atomic_store_n(guestWord(address+12),guestThread(),__ATOMIC_RELAXED);write32(address+8,1);write32(address+4,0);
         }
     }
-    auto mutex=cs->second;
-    // Contended: hand the machine over (the fair lock gives it to the waiting
-    // owner) instead of sleeping 1 ms per attempt; sleep only if it persists.
-    if(!mutex->try_lock()){
-        WaitScope scope("EnterCriticalSection",address);
-        for(unsigned spins=0;!mutex->try_lock();++spins){checkGuestProgress();yieldGuestMachine(spins<64?0:1);}
-    }
-    cs=criticalSections.find(address);
-    if(cs==criticalSections.end()||cs->second!=mutex){mutex->unlock();throw GuestStop("Critical section deleted while waiting");}
-    auto count=read32(address+8)+1; write32(address+8,count); write32(address+4,count-1); write32(address+12,guestThreadId);
-    if(count==1)currentTrace().hold(address);
     ret(0,1);
 }
 // TryEnterCriticalSection (Blur's job/stream threads): EnterCriticalSection
 // without waiting. Returns TRUE when the caller now owns it (also recursively).
-void tryEnterCritical() {
-    uint32_t address=arg(0); auto cs=criticalSections.find(address);
-    if(cs==criticalSections.end()){
-        if(read32(address+4)==UINT32_MAX&&read32(address+8)==0&&read32(address+12)==0){
-            criticalSections[address]=std::make_shared<std::recursive_mutex>();cs=criticalSections.find(address);
-        }else throw GuestStop("TryEnterCriticalSection without initialization: "+hex(address));
-    }
-    if(!cs->second->try_lock()){ret(0,1);return;}
-    auto count=read32(address+8)+1; write32(address+8,count); write32(address+4,count-1); write32(address+12,guestThreadId);
-    if(count==1)currentTrace().hold(address);
-    ret(1,1);
-}
+void tryEnterCritical() {ret(tryCritical(arg(0)),1);}
 void leaveCritical() {
-    uint32_t address=arg(0); auto cs=criticalSections.find(address); uint32_t count=read32(address+8);
-    if(cs==criticalSections.end()||!count||read32(address+12)!=guestThreadId) throw GuestStop("Unbalanced LeaveCriticalSection");
-    write32(address+8,--count);write32(address+4,count-1);if(!count){write32(address+12,0);currentTrace().release(address);}cs->second->unlock();
-    if(!count&&pendingCriticalDeletes.erase(address))criticalSections.erase(cs);
+    uint32_t address=arg(0),count=read32(address+8);
+    if(!count||read32(address+12)!=guestThread())
+        throw GuestStop("Unbalanced LeaveCriticalSection "+hex(address)+" by thread "+std::to_string(guestThread())+", owner "+std::to_string(read32(address+12))+" from "+hex(g_cur_func));
+    write32(address+8,--count);write32(address+4,count-1);
+    if(!count){
+        __atomic_store_n(guestWord(address+12),0u,__ATOMIC_RELAXED);
+        uint32_t* word=guestWord(address+16);
+        if(__atomic_exchange_n(word,0u,__ATOMIC_RELEASE)==2)guestFutex(word,FUTEX_WAKE,1);
+    }
     ret(0,1);
 }
 void deleteCritical() {
     uint32_t address=arg(0);
-    if(read32(address+8)){
-        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Deferring deletion of active guest critical section %08x owner=%u count=%u",address,read32(address+12),read32(address+8));
-        pendingCriticalDeletes[address]=true;
-    }else{criticalSections.erase(address);pendingCriticalDeletes.erase(address);}
+    if(read32(address+8))NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","DeleteCriticalSection %08x while owned by %u (count %u)",address,read32(address+12),read32(address+8));
+    else std::memset(ptr(address,24),0,24);
     ret(0,1);
 }
 void startupInfo() {std::memset(ptr(arg(0),68),0,68);write32(arg(0),68);ret(0,1);}
@@ -157,7 +153,7 @@ void consoleMode() {lastError=6;ret(0,2);}
 void currentProcess() {ret(UINT32_MAX,0);}
 void currentThread() {ret(0xfffffffeu,0);}
 void processId() {ret(static_cast<uint32_t>(getpid()),0);}
-void threadId() {ret(guestThreadId,0);}
+void threadId() {ret(guestThread(),0);}
 void version() {ret(5u|(1u<<8)|(2600u<<16),0);}
 void isDebugger() {ret(0,0);}
 void processorFeature() {
@@ -205,18 +201,17 @@ void fileTimeToSystemTime(){
         uint16_t((ticks%10000000ull)/10000ull)};
     std::memcpy(ptr(output,16),fields,16);lastError=0;ret(1,2);
 }
-void systemInfo() {uint32_t out=arg(0);std::memset(ptr(out,36),0,36);write32(out+4,4096);write32(out+8,0x10000);write32(out+12,0x7ffeffff);write32(out+16,1);write32(out+20,1);write32(out+24,586);write32(out+28,65536);uint16_t level=6;std::memcpy(ptr(out+32,2),&level,2);ret(0,1);}
-void sleepShim() {
-    uint32_t ms=arg(0);if(ms==UINT32_MAX)throw GuestStop("Infinite Sleep requires guest scheduler");
+// Blur's job system starts one worker thread less than the processors it is
+// told about (0x00506A30). Two cores are left to DXVK, the mixer and Android.
+uint32_t guestProcessors(){static const uint32_t count=uint32_t(std::clamp(std::thread::hardware_concurrency(),4u,6u)-2u);return count;}
+void systemInfo() {uint32_t out=arg(0);std::memset(ptr(out,36),0,36);write32(out+4,4096);write32(out+8,0x10000);write32(out+12,0x7ffeffff);write32(out+16,(1u<<guestProcessors())-1);write32(out+20,guestProcessors());write32(out+24,586);write32(out+28,65536);uint16_t level=6;std::memcpy(ptr(out+32,2),&level,2);ret(0,1);}
+void guestSleep(uint32_t ms){
+    if(!ms){checkGuestProgress();std::this_thread::yield();return;}
     WaitScope scope("Sleep",ms);
-    while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);ms-=chunk;}
-    ret(0,1);
-}
-void sleepEx(){
-    uint32_t ms=arg(0);if(!ms){checkGuestProgress();ret(0,2);return;}
     while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);if(ms!=UINT32_MAX)ms-=chunk;}
-    ret(0,2);
 }
+void sleepShim() {guestSleep(arg(0));ret(0,1);}
+void sleepEx(){guestSleep(arg(0));ret(0,2);}
 void exitProcess() {throw GuestStop("Guest requested ExitProcess("+std::to_string(arg(0))+") from "+hex(g_cur_func));}
 void debugString() {NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest: %s",guestString(arg(0)).c_str());ret(0,1);}
 void deleteGdiObject(){lastError=6;ret(0,1);} // No GDI-created objects are registered yet.
@@ -258,12 +253,11 @@ void getTimeZoneInformation(){
 void getProcessAffinityMask(){
     if(!processHandle(arg(0))){lastError=6;ret(0,3);return;}
     if(!arg(1)||!arg(2)){lastError=87;ret(0,3);return;}
-    // The serialized guest machine exposes one virtual x86 processor.
-    write32(arg(1),1);write32(arg(2),1);ret(1,3);
+    const uint32_t mask=(1u<<guestProcessors())-1;write32(arg(1),mask);write32(arg(2),mask);ret(1,3);
 }
 void setProcessAffinityMask(){
     if(!processHandle(arg(0))){lastError=6;ret(0,2);return;}
-    if(arg(1)!=1){lastError=87;ret(0,2);return;}ret(1,2);
+    if(!arg(1)||arg(1)>=1u<<guestProcessors()){lastError=87;ret(0,2);return;}ret(1,2);
 }
 void setPriorityClass(){
     if(!processHandle(arg(0))){lastError=6;ret(0,2);return;}uint32_t priority=arg(1);
@@ -544,11 +538,19 @@ const std::map<std::string,recomp_func_t> windowFunctions={
     {"GetClientRect",clientRect},{"GetCursorPos",cursorPosition},{"GetSystemMetrics",systemMetrics},
     {"SetCursorPos",setCursorPos},{"CharUpperA",charUpperA}
 };
-// Guest threads run one at a time under the machine lock, so plain accesses are atomic to them.
-void interlockedExchange(){uint32_t target=arg(0),old=read32(target);write32(target,arg(1));ret(old,2);}
-void interlockedIncrement(){uint32_t target=arg(0),value=read32(target)+1;write32(target,value);ret(value,1);}
-void interlockedDecrement(){uint32_t target=arg(0),value=read32(target)-1;write32(target,value);ret(value,1);}
-void interlockedCompareExchange(){uint32_t target=arg(0),old=read32(target);if(old==arg(2))write32(target,arg(1));ret(old,3);}
+// Atomic against each other and against the lifted lock-prefixed and xchg
+// instructions, which use the same stripes; full barriers, as on x86.
+template<class F> uint32_t interlocked(uint32_t target,F change){
+    uint32_t* word=guestWord(target);recomp_locked_begin(target);
+    uint32_t old=*word;*word=change(old);recomp_locked_end(target);return old;
+}
+void interlockedExchange(){uint32_t value=arg(1);ret(interlocked(arg(0),[&](uint32_t){return value;}),2);}
+void interlockedIncrement(){ret(interlocked(arg(0),[](uint32_t v){return v+1;})+1,1);}
+void interlockedDecrement(){ret(interlocked(arg(0),[](uint32_t v){return v-1;})-1,1);}
+void interlockedCompareExchange(){
+    uint32_t target=arg(0),value=arg(1),expected=arg(2);uint32_t* word=guestWord(target);
+    recomp_locked_begin(target);uint32_t old=*word;if(old==expected)*word=value;recomp_locked_end(target);ret(old,3);
+}
 // RaiseException: guest SEH frames live in the simulated TIB, and the only
 // raise on Blur's normal path is the MSVC SetThreadName convention
 // (0x406D1388, seen for a debugger only; its raiser catches it). Returning is

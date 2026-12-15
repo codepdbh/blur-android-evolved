@@ -1,11 +1,13 @@
-// Guest registers remain serialized; blocked native threads release the machine.
+// Every guest thread is a host thread with its own register file (recomp_cpu_t)
+// and runs in parallel. The tables below belong to the machine lock, which only
+// native calls hold; a blocked thread waits on its condition variable.
 struct GuestThread {
     pthread_t native{};
     uint32_t id{},handle{},start{},parameter{},stack{},tib{},exitCode=259,suspended{};
     int32_t priority=0;
     bool started=false,done=false;
     bool timer=false;
-    bool terminateRequested=false;uint32_t terminateCode=0;
+    std::atomic<bool> terminateRequested{false};uint32_t terminateCode=0;
 };
 struct GuestTimer {
     uint32_t id,delay,callback,parameter;bool periodic,cancelled=false,running=false,synchronous=false;
@@ -19,6 +21,28 @@ std::vector<std::shared_ptr<GuestThread>> guestThreads;
 std::map<uint32_t,std::shared_ptr<GuestThread>> threadHandles;
 uint32_t nextThreadId=2,nextThreadHandle=0xf0030000;
 struct GuestEvent {bool manual,signaled;};
+// Waiting: each waiting thread lists the objects it waits for; whoever signals
+// one wakes exactly those threads. The slice is a safety net and the pace of
+// what still has to be polled (waitable timers, sockets).
+struct GuestWaiter{std::condition_variable wake;std::vector<const void*> objects;};
+std::vector<GuestWaiter*> guestWaiters;
+void signalGuestObject(const void* object){
+    for(auto* waiter:guestWaiters)for(const void* wanted:waiter->objects)if(wanted==object){waiter->wake.notify_one();break;}
+}
+struct GuestWait{
+    GuestWaiter self;
+    explicit GuestWait(std::vector<const void*> objects){self.objects=std::move(objects);guestWaiters.push_back(&self);}
+    ~GuestWait(){guestWaiters.erase(std::find(guestWaiters.begin(),guestWaiters.end(),&self));}
+    GuestWait(const GuestWait&)=delete;GuestWait& operator=(const GuestWait&)=delete;
+    void sleep(std::chrono::steady_clock::time_point deadline,unsigned sliceMs){
+        if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
+        self.wake.wait_until(*machineLease,std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(sliceMs)));
+        checkGuestProgress();
+    }
+};
+std::chrono::steady_clock::time_point waitDeadline(uint32_t timeout){
+    return timeout==UINT32_MAX?std::chrono::steady_clock::time_point::max():std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
+}
 std::map<uint32_t,std::shared_ptr<GuestEvent>> eventHandles;
 std::map<std::string,std::weak_ptr<GuestEvent>> namedEvents;
 uint32_t nextEventHandle=0xf0040000;
@@ -27,7 +51,7 @@ uint32_t nextEventHandle=0xf0040000;
 // free mutex lost it every time to a thread releasing and retaking it in a
 // loop (Blur's main thread and its job threads: loads stalled for minutes).
 struct GuestMutex {uint32_t owner=0,depth=0;bool abandoned=false;std::string site;std::deque<uint32_t> waiters;
-    void handOff(){owner=0;depth=0;site.clear();if(!waiters.empty()){owner=waiters.front();waiters.pop_front();site=" (handed over)";}}
+    void handOff(){owner=0;depth=0;site.clear();if(!waiters.empty()){owner=waiters.front();waiters.pop_front();site=" (handed over)";}signalGuestObject(this);}
 };
 // Return addresses into Blur.exe on the guest stack: where a mutex was taken (thread report).
 std::string guestCallSites(){
@@ -75,7 +99,7 @@ void releaseSemaphore(){
     auto& value=*found->second;int32_t release=int32_t(arg(1));
     if(release<=0||value.count+release>value.maximum){lastError=298;ret(0,3);return;}  // ERROR_TOO_MANY_POSTS
     if(arg(2))write32(arg(2),uint32_t(value.count));
-    value.count+=release;ret(1,3);
+    value.count+=release;signalGuestObject(&value);ret(1,3);
 }
 // A waitable timer is an event that the waits switch on once its due time passes.
 struct GuestWaitTimer{std::chrono::steady_clock::time_point due;uint32_t periodMs=0;bool armed=false;};
@@ -112,14 +136,15 @@ void createEvent(){
     if(!event){event=std::make_shared<GuestEvent>(GuestEvent{arg(1)!=0,arg(2)!=0});if(!name.empty())namedEvents[name]=event;}
     uint32_t handle=nextEventHandle++;eventHandles.emplace(handle,event);ret(handle,4);
 }
-void setEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=true;ret(1,1);}
+void setEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=true;signalGuestObject(event->second.get());ret(1,1);}
 void resetEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=false;ret(1,1);}
 // ExitThread unwinds the lifted frames back to guestThreadEntry.
 struct GuestThreadExit{uint32_t code;};
 thread_local bool insideGuestThread=false;
 thread_local GuestThread* currentGuestThread=nullptr;
+std::atomic<bool> terminationUsed{false};   // keeps the thread-local look-up out of the hot path
 void checkGuestThreadCancellation(){
-    if(currentGuestThread&&currentGuestThread->terminateRequested)
+    if(terminationUsed.load(std::memory_order_relaxed)&&currentGuestThread&&currentGuestThread->terminateRequested)
         throw GuestThreadExit{currentGuestThread->terminateCode};
 }
 void terminateThread(){
@@ -128,7 +153,7 @@ void terminateThread(){
     if(!target){lastError=6;ret(0,2);return;}
     auto& thread=*target;
     if(!thread.done&&!thread.terminateRequested){
-        thread.terminateCode=arg(1);thread.terminateRequested=true;
+        thread.terminateCode=arg(1);thread.terminateRequested=true;terminationUsed=true;signalGuestObject(&thread);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Terminating guest thread %u exit=%u",thread.id,thread.terminateCode);
     }
     checkGuestThreadCancellation(); // Self-termination never returns.
@@ -144,6 +169,7 @@ void* guestThreadEntry(void* context){
     auto& thread=*static_cast<GuestThread*>(context);
     currentGuestThread=&thread;
     std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=thread.id;
+    GuestCpuScope cpu(thread.id);currentTrace();
     State fresh;fresh.esp=thread.stack+(4u<<20)-64;fresh.fs=thread.tib;fresh.load();
     try {
         while(thread.suspended){checkGuestProgress();yieldGuestMachine(1);}
@@ -155,11 +181,12 @@ void* guestThreadEntry(void* context){
         thread.exitCode=exit.code;
     }catch(const GuestStop& error){
         thread.exitCode=1;
-        if(!stopRequested){guestThreadFault=error.what();NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest thread %u: %s",thread.id,error.what());}
-    }catch(const std::exception& error){thread.exitCode=1;guestThreadFault=error.what();}
+        if(!stopRequested){if(!lease.owns_lock())lease.lock();setGuestThreadFault(error.what());NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest thread %u: %s",thread.id,error.what());}
+    }catch(const std::exception& error){thread.exitCode=1;if(!lease.owns_lock())lease.lock();setGuestThreadFault(error.what());}
+    if(!lease.owns_lock())lease.lock();
     guestTlsDetach(thread.tib);heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
     for(auto& value:mutexHandles)if(value.second->owner==thread.id){value.second->handOff();value.second->abandoned=true;}
-    forgetThreadTrace();thread.done=true;currentGuestThread=nullptr;machineLease=nullptr;return nullptr;
+    forgetThreadTrace();thread.done=true;signalGuestObject(&thread);currentGuestThread=nullptr;machineLease=nullptr;return nullptr;
 }
 void reapGuestThreads(){
     for(auto it=guestThreads.begin();it!=guestThreads.end();){
@@ -200,29 +227,37 @@ void waitThread(){
     WaitScope scope(mutexHandles.count(handle)?"WaitForSingleObject(mutex)":eventHandles.count(handle)?"WaitForSingleObject(event)":"WaitForSingleObject(thread)",handle);
     auto mutexFound=mutexHandles.find(handle);
     if(mutexFound!=mutexHandles.end()){
-        auto value=mutexFound->second;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
+        auto value=mutexFound->second;auto deadline=waitDeadline(timeout);
         if(value->owner&&value->owner!=guestThreadId){
+            GuestWait wait({value.get()});
             value->waiters.push_back(guestThreadId);
             auto leave=[&]{auto& w=value->waiters;w.erase(std::remove(w.begin(),w.end(),guestThreadId),w.end());};
             while(value->owner!=guestThreadId){
                 if(!value->owner){leave();break;}   // abandoned by an exiting owner with no hand-over
                 if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){leave();ret(258,2);return;}
-                try{checkGuestProgress();yieldGuestMachine(1);}catch(...){leave();if(value->owner==guestThreadId)value->handOff();throw;}
+                try{wait.sleep(deadline,50);}catch(...){leave();if(value->owner==guestThreadId)value->handOff();throw;}
             }
         }
         value->owner=guestThreadId;if(!value->depth++&&value->site.empty())value->site=guestCallSites();bool abandoned=value->abandoned;value->abandoned=false;ret(abandoned?128:0,2);return;
     }
     if(auto semaphore=semaphoreHandles.find(handle);semaphore!=semaphoreHandles.end()){
-        auto value=semaphore->second;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-        while(value->count<=0){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();yieldGuestMachine(1);}
+        auto value=semaphore->second;
+        if(value->count<=0){
+            auto deadline=waitDeadline(timeout);GuestWait wait({value.get()});
+            while(value->count<=0){if(std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}wait.sleep(deadline,50);}
+        }
         --value->count;ret(0,2);return;
     }
     auto eventFound=eventHandles.find(handle);
     if(found==threadHandles.end()&&eventFound==eventHandles.end()){lastError=6;ret(UINT32_MAX,2);return;}
     auto thread=found==threadHandles.end()?nullptr:found->second;
     auto event=eventFound==eventHandles.end()?nullptr:eventFound->second;
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-    while(thread?!thread->done:(pollWaitTimer(handle),!event->signaled)){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();yieldGuestMachine(1);}
+    auto pending=[&]{return thread?!thread->done:(pollWaitTimer(handle),!event->signaled);};
+    if(pending()){
+        auto deadline=waitDeadline(timeout);GuestWait wait({thread?static_cast<const void*>(thread.get()):event.get()});
+        const unsigned slice=waitTimers.count(handle)?1:50;
+        while(pending()){if(std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}pollGuestNetwork();if(!pending())break;wait.sleep(deadline,guestReceivesPending()?1:slice);}
+    }
     if(event&&!event->manual)event->signaled=false;
     ret(0,2);
 }
@@ -236,6 +271,13 @@ WaitableState waitableState(uint32_t handle){
     else if(auto thread=threadHandles.find(handle);thread!=threadHandles.end())ready=thread->second->done;
     else return WaitableState::invalid;
     return ready?WaitableState::ready:WaitableState::waiting;
+}
+const void* waitableObject(uint32_t handle){
+    if(auto mutex=mutexHandles.find(handle);mutex!=mutexHandles.end())return mutex->second.get();
+    if(auto semaphore=semaphoreHandles.find(handle);semaphore!=semaphoreHandles.end())return semaphore->second.get();
+    if(auto event=eventHandles.find(handle);event!=eventHandles.end())return event->second.get();
+    if(auto thread=threadHandles.find(handle);thread!=threadHandles.end())return thread->second.get();
+    return nullptr;
 }
 bool acquireWaitable(uint32_t handle){  // true when an abandoned mutex was taken
     if(auto mutex=mutexHandles.find(handle);mutex!=mutexHandles.end()){
@@ -253,7 +295,10 @@ void waitMultiple(){
         handles[i]=read32(list+i*4);
         if(waitableState(handles[i])==WaitableState::invalid){lastError=6;ret(UINT32_MAX,4);return;}
     }
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
+    auto deadline=waitDeadline(timeout);
+    std::vector<const void*> objects;unsigned slice=50;
+    for(uint32_t handle:handles){objects.push_back(waitableObject(handle));if(waitTimers.count(handle))slice=1;}
+    GuestWait wait(std::move(objects));
     WaitScope scope(all?"WaitForMultipleObjects(all)":"WaitForMultipleObjects(any)",handles[0]);
     for(;;){
         pollGuestNetwork();
@@ -278,8 +323,8 @@ void waitMultiple(){
                 ret(abandoned?128:0,4);return;
             }
         }else for(uint32_t i=0;i<count;++i)if(states[i]==WaitableState::ready){ret((acquireWaitable(handles[i])?128:0)+i,4);return;}
-        if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,4);return;}
-        checkGuestProgress();yieldGuestMachine(1);
+        if(std::chrono::steady_clock::now()>=deadline){ret(258,4);return;}
+        wait.sleep(deadline,guestReceivesPending()?1:slice);
     }
 }
 void joinGuestThreads(std::unique_lock<MachineMutex>& lease){

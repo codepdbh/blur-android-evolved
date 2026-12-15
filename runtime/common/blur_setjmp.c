@@ -31,7 +31,6 @@ static BLUR_TLS blur_jmp_record_t g_records[BLUR_JMP_RECORDS];
 static BLUR_TLS uint32_t g_nrecords;
 static BLUR_TLS uint32_t g_value;
 
-extern uint32_t g_fs_base;
 void blur_fatal(const char *why, uint32_t a, uint32_t b);
 
 static blur_jmp_record_t *find(uint32_t jb) {

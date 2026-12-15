@@ -1,11 +1,12 @@
 #pragma once
 #include "guest_memory.h"
 #include <map>
+#include <mutex>
 #include <algorithm>
 #include <vector>
 
 // Guest heap addresses and opaque handles never depend on host malloc pointers.
-// Calls are serialized by the guest machine lock.
+// One lock for all heaps: guest threads run in parallel and the CRT's malloc is HeapAlloc.
 class GuestHeaps {
     struct Block { uint32_t capacity, requested; };
     struct Heap { uint32_t options, maximum; uint64_t live{}; std::map<uint32_t,Block> blocks; };
@@ -22,6 +23,8 @@ private:
     std::map<uint32_t,uint32_t> free_{{firstArena,firstArenaEnd-firstArena},{secondArena,secondArenaSize}};
     std::map<uint32_t,Heap> heaps_;
     uint32_t next_=0xf0000104u;
+    mutable std::recursive_mutex mutex_;
+    using Guard=std::lock_guard<std::recursive_mutex>;
     void release(uint32_t address,uint32_t capacity) {
         auto next=free_.lower_bound(address);
         if (next!=free_.begin()) {
@@ -40,15 +43,18 @@ public:
     static constexpr uint32_t process=0xf0000100u;
     explicit GuestHeaps(GuestMemory& memory):memory_(memory) { heaps_.emplace(process,Heap{0,0,0,{}}); }
     uint32_t create(uint32_t options,uint32_t initial,uint32_t maximum) {
+        Guard guard(mutex_);
         if (maximum && initial>maximum) return 0;
         uint32_t id=next_; next_+=4; heaps_.emplace(id,Heap{options,maximum,0,{}}); return id;
     }
     bool destroy(uint32_t heap) {
+        Guard guard(mutex_);
         auto h=heaps_.find(heap); if (h==heaps_.end() || heap==process) return false;
         for (auto& b:h->second.blocks) release(b.first,b.second.capacity);
         heaps_.erase(h); return true;
     }
     uint32_t alloc(uint32_t heap,uint32_t flags,uint32_t bytes) {
+        std::unique_lock<std::recursive_mutex> guard(mutex_);
         auto h=heaps_.find(heap); if(h==heaps_.end()) return 0;
         uint64_t capacity=(uint64_t(std::max(bytes,1u))+15)&~uint64_t(15);
         if (capacity>UINT32_MAX || (h->second.maximum &&
@@ -66,20 +72,24 @@ public:
         memory_.commit(address,capacity+std::min<uint32_t>(remaining,4096u));
         free_.erase(slot); if(remaining) free_[address+static_cast<uint32_t>(capacity)]=remaining;
         h->second.blocks[address]={static_cast<uint32_t>(capacity),bytes}; h->second.live+=capacity;
+        guard.unlock();   // clearing a large block must not stop the other threads' mallocs
         if(flags&8) std::memset(memory_.address(address,capacity),0,capacity);
         return address;
     }
     bool free(uint32_t heap,uint32_t address) {
+        Guard guard(mutex_);
         auto h=heaps_.find(heap); if(h==heaps_.end()) return false;
         if(!address) return true;
         auto b=h->second.blocks.find(address); if(b==h->second.blocks.end()) return false;
         release(address,b->second.capacity); h->second.live-=b->second.capacity; h->second.blocks.erase(b); return true;
     }
     uint32_t size(uint32_t heap,uint32_t address) const {
+        Guard guard(mutex_);
         auto h=heaps_.find(heap); if(h==heaps_.end()) return UINT32_MAX;
         auto b=h->second.blocks.find(address); return b==h->second.blocks.end()?UINT32_MAX:b->second.capacity;
     }
     uint32_t realloc(uint32_t heap,uint32_t flags,uint32_t address,uint32_t bytes) {
+        Guard guard(mutex_);
         auto h=heaps_.find(heap); if(h==heaps_.end()) return 0;
         auto b=h->second.blocks.find(address); if(b==h->second.blocks.end()) return 0;
         auto old=b->second;

@@ -41,6 +41,8 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <cerrno>
 #include <deque>
 #ifdef __ANDROID__
@@ -51,20 +53,9 @@ extern "C" {
 #include "pe_format.h"
 #include "nfs_runtime.h"
 
-uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
-#ifndef RECOMP_X87_WINDOW
-double g_st[8];
-#endif
-int g_fp_top;
-uint16_t g_fpu_cw = 0x027f;
-uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
-uint64_t g_mm[8];
-V128 g_xmm[8];
-uint32_t g_mxcsr = 0x1f80;
-uint32_t g_fs_base, g_gs_base, g_cur_func;
+// The register file is per guest thread (recomp_cpu_t, GuestCpuScope below).
 ptrdiff_t g_mem_base;
-uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
-uint32_t g_icall_trace_idx, g_icall_count;
+volatile int g_recomp_stripes[64<<4];
 }
 
 // Defined with guestDrivingControls; guest_modules.inc posts a notice for the player.
@@ -106,71 +97,59 @@ struct State {
 struct Import { std::string name; recomp_func_t function{}; uint64_t calls{}; };
 std::unique_ptr<GuestMemory> memory;
 std::unique_ptr<GuestHeaps> heaps;
-// The guest machine lock: FIFO by ticket and recursive per thread, with the
-// std::recursive_mutex interface the scheduler code already uses.
-//
-// std::recursive_mutex is not fair. The game thread releases the machine
-// around imports and every 500 us, then asks for it again at once and usually
-// wins; the guest audio mixer thread waited behind it, filled its DirectSound
-// ring too late, and the mixer replayed stale data ("the sound loops"). The
-// same starvation made the Windows build stutter until native32 got a ticket
-// lock. Here every unlock hands the machine to the longest waiter.
-class MachineMutex {
-    std::mutex m_;
-    std::condition_variable cv_;
-    uint64_t next_=0,serving_=0;
-    std::thread::id owner_{};
-    unsigned depth_=0;
-public:
-    void lock(){
-        const auto me=std::this_thread::get_id();
-        std::unique_lock<std::mutex> l(m_);
-        if(owner_==me){++depth_;return;}
-        const uint64_t ticket=next_++;
-        cv_.wait(l,[&]{return serving_==ticket;});
-        owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();
-    }
-    // When the current owner got the machine; only the owner reads it.
-    std::chrono::steady_clock::time_point acquired{};
-    bool try_lock(){
-        const auto me=std::this_thread::get_id();
-        std::lock_guard<std::mutex> l(m_);
-        if(owner_==me){++depth_;return true;}
-        if(next_!=serving_)return false;
-        ++next_;owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();return true;
-    }
-    bool hasWaiters(){
-        std::lock_guard<std::mutex> lock(m_);
-        return next_>serving_+1; // the current owner already holds one ticket
-    }
-    void unlock(){
-        {
-            std::lock_guard<std::mutex> l(m_);
-            if(--depth_)return;
-            owner_={};++serving_;
-            if(next_==serving_)return;          // nobody waiting
-        }
-        cv_.notify_all();
-    }
-};
+// The machine lock guards the HLE's tables. Lifted code never holds it: guest
+// threads run in parallel on their own register files, and a native call takes
+// the lock for its own short work (enterNative). It used to serialise the whole
+// guest, one thread at a time; in a race the game's main thread then got about
+// half of one core, whatever the phone.
+using MachineMutex=std::mutex;
 MachineMutex machine;
 thread_local std::unique_lock<MachineMutex>* machineLease=nullptr;
 thread_local uint32_t guestThreadId=1;
+inline uint32_t guestThread(){return recomp_cpu->h_thread;}
+inline void cpuRelax(){__asm__ volatile("yield");}
+// Gives this host thread a guest register file and puts back what the host kept
+// in the reserved register.
+class GuestCpuScope{
+    std::unique_ptr<recomp_cpu_t> cpu_{new recomp_cpu_t()};
+    recomp_cpu_t* host_;
+public:
+    explicit GuestCpuScope(uint32_t thread):host_(recomp_cpu){
+        cpu_->x_sp=RECOMP_X87_SLOTS/2;cpu_->x_cw=0x027f;cpu_->v_mxcsr=0x1f80;cpu_->h_thread=thread;
+        guestThreadId=thread;recomp_cpu=cpu_.get();
+    }
+    ~GuestCpuScope(){recomp_cpu=host_;}
+    GuestCpuScope(const GuestCpuScope&)=delete;GuestCpuScope& operator=(const GuestCpuScope&)=delete;
+};
+// Runs a scope without the machine lock when this thread holds it (guest
+// callbacks, blocking host calls) and takes it back, also when unwinding.
+class MachineReleased{
+    bool held_;
+public:
+    MachineReleased():held_(machineLease&&machineLease->owns_lock()){if(held_)machineLease->unlock();}
+    ~MachineReleased(){if(held_)machineLease->lock();}
+    MachineReleased(const MachineReleased&)=delete;MachineReleased& operator=(const MachineReleased&)=delete;
+};
+class MachineHeld{
+    bool taken_;
+public:
+    MachineHeld():taken_(!machineLease->owns_lock()){if(taken_)machineLease->lock();}
+    ~MachineHeld(){if(taken_&&machineLease->owns_lock())machineLease->unlock();}
+    MachineHeld(const MachineHeld&)=delete;MachineHeld& operator=(const MachineHeld&)=delete;
+};
 std::vector<Import> imports;
 std::map<std::string,uint32_t> modules;
 thread_local uint32_t lastError=0;
 uint32_t imageBase{}, imageSize{}, entry{};
 uint32_t resourceRva{},resourceSize{};
-// Set and read under the machine lock with no yield in between (lookup -> call):
-// plain globals, not thread_local, which cost a TLS descriptor call per COM call.
-uint32_t lastImport{};
 std::string hostGameRoot;
 std::string guestLanguage="Spanish";
 bool guestWidescreen=true;
 std::atomic<bool> stopRequested{false};
 std::atomic<bool> guestPaused{false};
 std::chrono::steady_clock::time_point bootDeadline;
-std::string guestThreadFault;
+std::string guestThreadFault;std::atomic<bool> guestFaulted{false};
+void setGuestThreadFault(const char* what){if(guestThreadFault.empty())guestThreadFault=what;guestFaulted=true;}
 bool timerTestActive=false;std::vector<uint32_t> timerTestCalls;
 constexpr uint32_t timerTestAddress=0x7b000010u;
 uint32_t read32(uint32_t va);
@@ -178,21 +157,19 @@ uint32_t read32(uint32_t va);
 // what it was waiting for, dumped when the game stops presenting frames.
 struct GuestThreadTrace {
     std::atomic<uint32_t> func{0},handle{0},esp{0};std::atomic<const char*> wait{nullptr};
-    std::array<std::atomic<uint32_t>,8> held{};  // critical sections this thread owns (outermost entries)
-    void hold(uint32_t cs){for(auto& slot:held){uint32_t empty=0;if(slot.compare_exchange_strong(empty,cs))return;}}
-    void release(uint32_t cs){for(auto& slot:held){uint32_t value=cs;if(slot.compare_exchange_strong(value,0))return;}}
+    const recomp_cpu_t* cpu=nullptr;   // alive until forgetThreadTrace
 };
 std::mutex threadTracesMutex;
 std::map<uint32_t,std::shared_ptr<GuestThreadTrace>> threadTraces;
 std::string mutexOwnerText(uint32_t handle);  // guest_threads.inc
 thread_local std::shared_ptr<GuestThreadTrace> threadTrace;
 GuestThreadTrace& currentTrace(){
-    if(!threadTrace){threadTrace=std::make_shared<GuestThreadTrace>();std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces[guestThreadId]=threadTrace;}
+    if(!threadTrace){threadTrace=std::make_shared<GuestThreadTrace>();threadTrace->cpu=recomp_cpu;std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces[guestThreadId]=threadTrace;}
     return *threadTrace;
 }
 void forgetThreadTrace(){std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces.erase(guestThreadId);threadTrace.reset();}
 struct WaitScope {
-    WaitScope(const char* what,uint32_t handle){auto& trace=currentTrace();trace.wait=what;trace.handle=handle;}
+    WaitScope(const char* what,uint32_t handle){auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;trace.handle=handle;trace.wait=what;}
     ~WaitScope(){currentTrace().wait=nullptr;}
 };
 std::atomic<int64_t> lastPresentMs{0};
@@ -212,101 +189,64 @@ void startStallWatch(){
             if(forced)forcedAt=steadyMs();else reportedFor=last;
             NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest %s: no frame for %lld s; guest threads:",forced?"thread report":"stall",static_cast<long long>(idle/1000));
             {
-                // Where the running threads yield over two seconds (400 samples).
+                // Where the running threads are over two seconds (400 samples).
                 std::map<uint32_t,std::map<uint32_t,unsigned>> samples;
-                std::map<uint32_t,unsigned> running;   // g_cur_func of whichever thread holds the machine
                 for(int i=0;i<400;++i){
-                    ++running[__atomic_load_n(&g_cur_func,__ATOMIC_RELAXED)];
                     {std::lock_guard<std::mutex> lock(threadTracesMutex);
-                     for(auto& [id,trace]:threadTraces)if(!trace->wait.load())++samples[id][trace->func.load()];}
+                     for(auto& [id,trace]:threadTraces)if(!trace->wait.load())++samples[id][__atomic_load_n(&trace->cpu->m_func,__ATOMIC_RELAXED)];}
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
-                {std::vector<std::pair<unsigned,uint32_t>> top;for(auto& [f,n]:running)top.push_back({n,f});
-                 std::sort(top.rbegin(),top.rend());std::string text;
-                 for(size_t i=0;i<top.size()&&i<12;++i)text+=" "+hex(top[i].second)+"x"+std::to_string(top[i].first);
-                 NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  machine runs:%s",text.c_str());}
                 for(auto& [id,funcs]:samples){
                     std::vector<std::pair<unsigned,uint32_t>> top;for(auto& [f,n]:funcs)top.push_back({n,f});
                     std::sort(top.rbegin(),top.rend());std::string text;
                     for(size_t i=0;i<top.size()&&i<8;++i)text+=" "+hex(top[i].second)+"x"+std::to_string(top[i].first);
-                    NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u yields at:%s",id,text.c_str());
+                    NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u runs:%s",id,text.c_str());
                 }
             }
             std::lock_guard<std::mutex> lock(threadTracesMutex);
             for(auto& [id,trace]:threadTraces){
                 const char* wait=trace->wait.load();uint32_t handle=trace->handle.load();
-                std::string detail,held,callers;
+                std::string detail,callers;
                 // Read-only peeks at guest memory from this host thread: stable while the guest is stuck.
                 if(wait&&!std::strcmp(wait,"EnterCriticalSection")&&memory&&memory->readable(handle,24))
                     detail=" (owner thread "+std::to_string(read32(handle+12))+", count "+std::to_string(read32(handle+8))+")";
                 if(wait&&std::strstr(wait,"(mutex)"))detail=mutexOwnerText(handle);
-                for(auto& slot:trace->held)if(uint32_t cs=slot.load())held+=" "+hex(cs);
-                uint32_t esp=trace->esp.load();
+                uint32_t esp=wait?trace->esp.load():__atomic_load_n(&trace->cpu->r_sp,__ATOMIC_RELAXED);
                 for(unsigned i=0,found=0;memory&&i<256&&found<10;++i){
                     if(!memory->readable(esp+i*4,4))break;
                     uint32_t value=read32(esp+i*4);
                     if(value>=0x401000u&&value<0x88F2A5u&&recomp_lookup(value)==nullptr){callers+=" "+hex(value);++found;}
                 }
-                NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u at %08x %s %08x%s; holds:%s; stack:%s",id,trace->func.load(),
-                    wait?wait:"running",wait?handle:0u,detail.c_str(),held.empty()?" none":held.c_str(),callers.c_str());
+                NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u at %08x %s %08x%s; stack:%s",id,wait?trace->func.load():__atomic_load_n(&trace->cpu->m_func,__ATOMIC_RELAXED),
+                    wait?wait:"running",wait?handle:0u,detail.c_str(),callers.c_str());
             }
         }
     }).detach();});
 }
 void checkGuestThreadCancellation();
+// Sleeps with the machine lock released (when this thread holds it).
 void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_point deadline={}) {
-    if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
-    {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
-    State saved;saved.save();machineLease->unlock();
-    if(deadline!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(deadline);
-    else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
-    machineLease->lock();saved.load();checkGuestThreadCancellation();
+    {MachineReleased released;
+     if(deadline!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(deadline);
+     else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();}
+    checkGuestThreadCancellation();
 }
 void pollGuestNetwork();
-thread_local bool renderThread=false;
-void checkGuestSlice(){
-    auto now=std::chrono::steady_clock::now();
-    if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-    auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
-    if(now-machine.acquired>=slice){pollGuestNetwork();if(machine.hasWaiters())yieldGuestMachine();}
-}
+bool guestReceivesPending();
+// Every native call and every 65536th lifted back edge passes here: three
+// relaxed loads unless something wants this thread's attention.
 void checkGuestProgress() {
     checkGuestThreadCancellation();
-    while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
-    if(stopRequested.load())throw GuestStop("Guest execution cancelled");
-    // Imports and lifted back edges can reach this hook many times per frame.
-    // Keep cancellation immediate, but amortize full register saves and native
-    // scheduler handovers over a short time slice rather than every call.
-    // One time slice for whichever guest thread holds the machine.
-    //
-    // Slices count from when this thread acquired the machine (a shared
-    // deadline left the incoming thread an expired slice, so it handed the
-    // machine straight back). The render thread, the one presenting, gets
-    // 3 ms and the others 500 us: every handover wakes the queued threads in
-    // turn, and with 500 us slices the Underground 2 render thread spent 56%
-    // of its wall time waiting to get the machine back (Redmi Note 8).
-    static unsigned checkpoints=0;
-    if((++checkpoints&63u)==0)checkGuestSlice();
-    if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
+    while(guestPaused.load(std::memory_order_relaxed)&&!stopRequested.load())yieldGuestMachine(20);
+    if(stopRequested.load(std::memory_order_relaxed))throw GuestStop("Guest execution cancelled");
+    if(guestFaulted.load(std::memory_order_relaxed)){MachineHeld held;throw GuestStop(guestThreadFault);}
 }
-// Lifted loops call this every RECOMP_YIELD_EVERY (65536) back edges, already
-// milliseconds of work: the clock is read every time. Through
-// checkGuestProgress's 1-in-64 sampling a loop-bound thread held the machine
-// for 4M back edges between looks. Blur's audio DSP (thread 13, few imports)
-// ran hundreds of ms per turn against its 500 us slice and took 62% of the
-// machine in a race, leaving the render thread 27%.
 void checkGuestBackedge() {
-    checkGuestThreadCancellation();
-    while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
-    if(stopRequested.load())throw GuestStop("Guest execution cancelled");
-    // 0x00847000 is Blur's recursive spinlock (lock cmpxchg8b on an owner/count
-    // pair, retried with no pause or yield). Here 65536 back edges in it mean
-    // another guest thread owns the lock, and that thread can only release it
-    // while it has the machine: hand it over now instead of spinning out a 3 ms
-    // render slice against the audio thread's 500 us (a 12 s frame stall).
-    if(g_cur_func==0x00847000u&&machine.hasWaiters())yieldGuestMachine();
-    else checkGuestSlice();
-    if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
+    checkGuestProgress();
+    if(std::chrono::steady_clock::now()>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
+    // 65536 back edges in Blur's recursive spinlock (0x00847000, lock cmpxchg8b
+    // with no pause): its owner has probably lost its core.
+    if(g_cur_func==0x00847000u)std::this_thread::yield();
 }
 constexpr uint32_t importBase = 0x7f000000u;
 constexpr uint32_t stackBase = 0x20000000u, stackSize = 16u << 20, tib = 0x21000000u;
@@ -358,7 +298,7 @@ void guestTlsDetach(uint32_t tib){
     heaps->free(GuestHeaps::process,array);write32(tib+0x2c,0);
 }
 void unsupported() {
-    uint32_t index = (lastImport-importBase)/16;
+    uint32_t index = (recomp_cpu->h_import-importBase)/16;
     throw GuestStop("HLE pendiente: " + imports.at(index).name + " desde " + hex(g_cur_func));
 }
 void getVersion() {
@@ -401,14 +341,18 @@ void heapDestroy() { ret(heaps->destroy(arg(0)),1); }
 void getProcessHeap() { ret(GuestHeaps::process,0); }
 void getProcAddress();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
-uint32_t d3dToken{};
+// D3D9 has its own lock: the loader threads create textures while the render
+// thread draws, and neither holds up the other native calls. It is taken before
+// the machine lock, never after.
+std::mutex d3dMutex;
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
 void d3dDispatch(){
+    uint32_t token=recomp_cpu->h_import;std::unique_lock<std::mutex> d3d(d3dMutex);
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each D3D9 call.
-    const uint32_t* args=static_cast<const uint32_t*>(ptr(g_esp+4,128));uint32_t count=0;uint32_t token=d3dToken;
+    const uint32_t* args=static_cast<const uint32_t*>(ptr(g_esp+4,128));uint32_t count=0;
     static uint64_t bridgeCalls=0;static std::chrono::nanoseconds bridgeTime{},presentTime{};
     // Time one call in 64 (and every Present) so the statistic does not cost
     // two clock reads on each of the ~40k calls in a race frame.
@@ -429,14 +373,11 @@ void d3dDispatch(){
         {unsigned limit=frameLimit.load(std::memory_order_relaxed);
          frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),1000000000ll/(limit?limit:60));}
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
-        // The renderer has returned; guest audio/streaming workers can use the
-        // machine while this thread waits. Late frames incur no extra delay.
-        renderThread=true;
-        if(deadline>now)yieldGuestMachine(0,deadline);
-        else if(machine.hasWaiters())yieldGuestMachine();
+        // Late frames incur no extra delay.
+        if(deadline>now){d3d.unlock();yieldGuestMachine(0,deadline);d3d.lock();}
         frameBegan=std::chrono::steady_clock::now();
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
-        if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
+        if(++frames==120){{MachineHeld held;serviceGuestSound();}auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
             std::vector<std::pair<uint64_t,uint32_t>> slowest;for(auto& [method,entry]:methodTime)slowest.push_back({entry.first,method});
@@ -462,6 +403,8 @@ uint32_t callGuest(uint32_t va,const uint32_t* args,size_t count,uint32_t cleanu
 // frame and a std::vector per call cost a malloc/free pair.
 inline uint32_t callGuest(uint32_t va,std::initializer_list<uint32_t> args,uint32_t cleanup=0,bool threadStart=false){return callGuest(va,args.begin(),args.size(),cleanup,threadStart);}
 inline uint32_t callGuest(uint32_t va,const std::vector<uint32_t>& args,uint32_t cleanup=0,bool threadStart=false){return callGuest(va,args.data(),args.size(),cleanup,threadStart);}
+// Entry points published to lifted code, which reads them without a lock.
+std::array<std::atomic<recomp_func_t>,8192> importEntries{};
 #include "guest_threads.inc"
 #include "guest_files.inc"
 #include "guest_kernel.inc"
@@ -508,7 +451,7 @@ void testGuestThreadTermination(){
         }
         uint32_t self=callGuest(create,{0,0,start,2,0,0});require(self!=0);handles.push_back(self);finished(self,93);
         for(uint32_t handle:handles)require(callGuest(close,{handle})==1);
-        handles.clear();reapGuestThreads();imports.resize(importCount);eventHandles.erase(event);
+        handles.clear();reapGuestThreads();imports.resize(importCount);importEntries[importCount]=nullptr;eventHandles.erase(event);
         heaps->free(GuestHeaps::process,data);saved.load();lastError=savedError;
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Thread termination passed: blocked, running, suspended, self, completed, exit codes, waits and ABI");
     }catch(...){
@@ -518,26 +461,28 @@ void testGuestThreadTermination(){
 }
 void testGuestScheduling(){
     State original;original.save();uint32_t savedError=lastError,savedTLS=tlsValues[1087];
+    MachineReleased parallel;
     g_eax=0x11223344;g_fs_base=0x21000000;g_st[0]=123.5;g_xmm[7].u64[0]=0x123456789abcdef0ull;
     lastError=111;tlsValues[1087]=0x55;
-    bool done=false;std::string failure;
+    std::atomic<bool> done{false};std::string failure,workerFailure;
     std::thread worker([&]{
-        std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=9000;
+        std::unique_lock<MachineMutex> lease(machine,std::defer_lock);machineLease=&lease;GuestCpuScope cpu(9000);
         State fresh;fresh.eax=0xaabbccdd;fresh.fs=0xdead1000;fresh.st[0]=-456.25;fresh.xmm[7].u64[0]=0xfedcba9876543210ull;fresh.load();
         lastError=222;tlsValues[1087]=0xaa;
-        try{for(unsigned i=0;i<100;++i){checkGuestProgress();yieldGuestMachine();
+        try{for(unsigned i=0;i<100;++i){checkGuestProgress();yieldGuestMachine(i%10==0);
             if(g_eax!=0xaabbccdd||g_fs_base!=0xdead1000||g_st[0]!=-456.25||g_xmm[7].u64[0]!=0xfedcba9876543210ull||lastError!=222||tlsValues[1087]!=0xaa)
                 throw GuestStop("Guest worker context was not isolated");}}
-        catch(const std::exception& error){failure=error.what();}
+        catch(const std::exception& error){workerFailure=error.what();}
         forgetThreadTrace();done=true;machineLease=nullptr;
     });
     try{while(!done){checkGuestProgress();yieldGuestMachine(0,std::chrono::steady_clock::now()+std::chrono::milliseconds(1));
         if(g_eax!=0x11223344||g_fs_base!=0x21000000||g_st[0]!=123.5||g_xmm[7].u64[0]!=0x123456789abcdef0ull||lastError!=111||tlsValues[1087]!=0x55)
             failure="Main guest context was not preserved during handover";
     }}catch(const std::exception& error){failure=error.what();}
-    machineLease->unlock();worker.join();machineLease->lock();original.load();lastError=savedError;tlsValues[1087]=savedTLS;
+    worker.join();original.load();lastError=savedError;tlsValues[1087]=savedTLS;
+    if(failure.empty())failure=workerFailure;
     if(!failure.empty())throw GuestStop(failure);
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest scheduler passed 100 handovers with separate integer, FS, x87, XMM, TLS and last-error state");
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest scheduler passed 100 checks in parallel with separate integer, FS, x87, XMM, TLS and last-error state");
 }
 void testGuestSoundCaps(){
     State saved;saved.save();
@@ -630,6 +575,8 @@ std::string moduleString(uint32_t base, uint32_t size, uint32_t rva) {
     throw GuestStop("Unterminated PE import name");
 }
 void imageRange(uint32_t rva, uint64_t bytes) { moduleRange(imageSize,rva,bytes); }
+extern "C" float blur_widescreen_menu_fov(float aspect);   // runtime/common/blur_widescreen.c
+extern "C" nfs_override_fn blur_widescreen_lookup(uint32_t va);
 extern "C" void blur_securom_vm_init(uint32_t process_id);
 extern "C" void blur_guest_longjmp(void);   // runtime/common/blur_setjmp.c
 extern "C" void blur_fatal(const char* why,uint32_t a,uint32_t b){
@@ -737,6 +684,7 @@ void loadImage(const char* path) {
 }
 uint32_t callGuest(uint32_t va, const uint32_t* args, size_t count, uint32_t cleanup, bool threadStart) {
     State saved; saved.save();
+    MachineReleased parallel;   // lifted code never runs under the lock
     try {
         recomp_func_t fn=recomp_lookup_manual(va);if(!fn)fn=recomp_lookup(va);
         if (!fn) fn=recomp_lookup_import(va);
@@ -792,18 +740,30 @@ void testGuestFileTime(){
 }
 void testGuestCriticalSections(){
     auto imported=[&](const std::string& name){for(uint32_t i=0;i<imports.size();++i)if(imports[i].name=="kernel32.dll!"+name)return importBase+i*16;return 0u;};
-    uint32_t initialize=imported("InitializeCriticalSection"),enter=imported("EnterCriticalSection"),leave=imported("LeaveCriticalSection"),remove=imported("DeleteCriticalSection");
-    if(!initialize||!enter||!leave||!remove){NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest critical-section self-check skipped: imports missing");return;}
-    uint32_t data=allocate(32);std::memset(ptr(data,32),0xa5,32);
+    uint32_t initialize=imported("InitializeCriticalSection"),enter=imported("EnterCriticalSection"),leave=imported("LeaveCriticalSection"),remove=imported("DeleteCriticalSection"),increment=imported("InterlockedIncrement");
+    if(!initialize||!enter||!leave||!remove||!increment){NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest critical-section self-check skipped: imports missing");return;}
+    uint32_t data=allocate(48);std::memset(ptr(data,48),0xa5,48);
     callGuest(initialize,{data});callGuest(enter,{data});callGuest(enter,{data});
     bool okay=read32(data+8)==2&&read32(data+12)==guestThreadId&&read32(data+24)==0xa5a5a5a5u;
-    callGuest(remove,{data});okay=okay&&criticalSections.count(data)&&pendingCriticalDeletes.count(data);
-    callGuest(leave,{data});okay=okay&&read32(data+8)==1&&criticalSections.count(data);
-    callGuest(leave,{data});okay=okay&&!criticalSections.count(data)&&!pendingCriticalDeletes.count(data)&&read32(data+8)==0;
-    callGuest(initialize,{data});callGuest(remove,{data});okay=okay&&!criticalSections.count(data);
-    heaps->free(GuestHeaps::process,data);
-    if(!okay)throw GuestStop("Guest critical-section retirement self-check failed");
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest critical sections passed recursion, owner, guards, deferred retirement and reinitialization");
+    callGuest(leave,{data});okay=okay&&read32(data+8)==1&&read32(data+12)==guestThreadId;
+    callGuest(leave,{data});okay=okay&&read32(data+8)==0&&read32(data+12)==0&&read32(data+4)==UINT32_MAX;
+    // Two host threads in parallel: a plain counter under the critical section
+    // and an interlocked one must both come out exact.
+    write32(data+32,0);write32(data+36,0);constexpr uint32_t rounds=20000;
+    const uint32_t stack=allocate(4096);std::string failure;
+    auto work=[&]{for(uint32_t i=0;i<rounds;++i){callGuest(enter,{data});write32(data+32,read32(data+32)+1);callGuest(leave,{data});callGuest(increment,{data+36});}};
+    auto began=std::chrono::steady_clock::now();
+    {MachineReleased parallel;
+     std::thread other([&]{std::unique_lock<MachineMutex> lease(machine,std::defer_lock);machineLease=&lease;GuestCpuScope cpu(9002);g_esp=stack+4032;g_fs_base=tib;
+         try{work();}catch(const std::exception& error){failure=error.what();}forgetThreadTrace();machineLease=nullptr;});
+     try{work();}catch(...){other.join();throw;}other.join();}
+    double ns=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-began).count()/(rounds*3);
+    if(!failure.empty())throw GuestStop("Guest critical-section worker: "+failure);
+    okay=okay&&read32(data+32)==2*rounds&&read32(data+36)==2*rounds&&read32(data+8)==0;
+    callGuest(remove,{data});
+    heaps->free(GuestHeaps::process,stack);heaps->free(GuestHeaps::process,data);
+    if(!okay)throw GuestStop("Guest critical-section self-check failed");
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest critical sections passed recursion, owner, guards and 2x%u contended rounds in parallel (%.0f ns per native call)",rounds,ns);
 }
 } // namespace
 
@@ -880,6 +840,8 @@ void networkConnectionActiveBinding(){
 void setGuestOnlineLogin(bool show){showOnlineLogin=show;}
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     if(va==0x00C17180u)return networkConnectionActiveBinding;
+    if(nfs_override_fn fn=blur_widescreen_lookup(va))return fn;
+    if(va-0x7c000000u<0x04000000u)return nullptr;   // native entries: recomp_lookup_import
     if(crtSortTestActive&&va==crtSortTestAddress)return crtQsort;
     if(crtSortTestActive&&va==crtCompareTestAddress)return crtCompareTest;
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;
@@ -891,20 +853,50 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     if(recomp_func_t lifted=recomp_lookup(va))return lifted;
     return nfs_override_lookup(va);
 }
+namespace {
+// What lifted code calls for an import: the HLE body under the machine lock.
+void enterNative(){
+    MachineHeld held;const uint32_t index=(recomp_cpu->h_import-importBase)/16;
+    auto& import=imports[index];
+    if(++import.calls<=3)
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest import %s from %08x",import.name.c_str(),g_cur_func);
+    import.function();
+}
+void enterSound(){MachineHeld held;soundToken=recomp_cpu->h_import;soundDispatch();}
+void enterInput(){MachineHeld held;inputToken=recomp_cpu->h_import;inputDispatch();}
+// Frequent calls that need none of the HLE's tables, or lock what they need.
+// longjmp must not hold the lock: it never returns here to release it.
+const std::set<recomp_func_t>& parallelImports(){
+    static const std::set<recomp_func_t> set={enterCritical,tryEnterCritical,leaveCritical,initializeCritical,initializeCriticalSpin,deleteCritical,
+        interlockedExchange,interlockedIncrement,interlockedDecrement,interlockedCompareExchange,interlockedExchangeAdd,
+        tlsGet,tlsSet,getLastError,setLastError,threadId,currentProcess,currentThread,processId,isDebugger,
+        tickCount,performanceCounter,performanceFrequency,systemFileTime,switchToThread,sleepShim,sleepEx,
+        heapAlloc,heapFree,heapRealloc,heapSize,getProcessHeap,encodePointer,raiseException,blur_guest_longjmp};
+    return set;
+}
+void publishImport(uint32_t index){
+    if(index>=importEntries.size())throw GuestStop("Too many imports");
+    recomp_func_t function=imports[index].function;
+    importEntries[index].store(parallelImports().count(function)?function:enterNative,std::memory_order_release);
+}
+}
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     checkGuestProgress();
-    if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000&&!(va%16)){soundToken=va;return soundDispatch;}
-    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
+    recomp_cpu->h_import=va;
+    if(va%16)return nullptr;
+    if(va>=importBase){
+        uint32_t index=(va-importBase)/16;
+        if(index>=importEntries.size())return nullptr;
+        recomp_func_t entry=importEntries[index].load(std::memory_order_acquire);
+        if(!entry&&index<imports.size()){MachineHeld held;publishImport(index);entry=importEntries[index].load();}
+        return entry;
+    }
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
-    if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
+    if(va>=0x7e001000u&&va<0x7e010000u)return d3dDispatch;
 #endif
-    if (va<importBase || (va-importBase)%16) return nullptr;
-    uint32_t index=(va-importBase)/16;
-    if (index>=imports.size()) return nullptr;
-    lastImport=va;
-    if(++imports[index].calls<=3)
-        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest import %s from %08x",imports[index].name.c_str(),g_cur_func);
-    return imports[index].function;
+    if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000)return enterSound;
+    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000)return enterInput;  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
+    return nullptr;
 }
 extern "C" void recomp_unresolved(const char* kind,uint32_t va,uint32_t from) {
     NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","Unresolved %s %08x from %08x: eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x esp=%08x",
@@ -925,6 +917,7 @@ std::string connectGuestRuntime(const char* executable) {
     stayOnPerformanceCores(true);  // the guest main thread
     std::unique_lock<MachineMutex> guard(machine);machineLease=&guard;
     if (memory) return "Runtime guest ya inicializado";
+    GuestCpuScope cpu(1);currentTrace();imports.reserve(8192);
     State original; original.save();
     try {
         stopRequested=false;
@@ -935,7 +928,7 @@ std::string connectGuestRuntime(const char* executable) {
         bootDeadline=std::chrono::steady_clock::now()+std::chrono::minutes(5);
 #endif
         recomp_yield_hook=checkGuestBackedge;
-        memory=std::make_unique<GuestMemory>();
+        memory=std::make_unique<GuestMemory>(uintptr_t(RECOMP_MEM_BASE));
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest memory base %p (host address = base + guest VA)",memory->base());
@@ -953,6 +946,10 @@ std::string connectGuestRuntime(const char* executable) {
             float longSide=float(std::max(displayWidth.load(),displayHeight.load())),shortSide=float(std::min(displayWidth.load(),displayHeight.load()));
             float aspect=shortSide>0?longSide/shortSide:16.f/9.f;
             nfs_widescreen_set_display_aspect(aspect);
+            // The 3D menu layer's field of view (blur_widescreen.c): wider than 16:9, its top bar was cut off.
+            {const float fov=blur_widescreen_menu_fov(aspect);uint32_t bits;std::memcpy(&bits,&fov,4);
+             if(read32(0x00E8C2A0u)!=0x3f833333u)throw GuestStop("menu field of view constant not found");
+             write32(0x00E8C2A0u,bits);}
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Wide display aspect %.3f; proportional HUD and original camera retained",aspect);
         }else NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Widescreen disabled: original 4:3 geometry");
         memory->commit(stackBase,stackSize); memory->commit(tib,0x1000);
@@ -982,6 +979,7 @@ std::string connectGuestRuntime(const char* executable) {
         original.load();
         return "Entrada guest terminada: "+std::to_string(result);
     } catch (const std::exception& e) {
+        if(!guard.owns_lock())guard.lock();
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest integration boundary: %s",e.what());
         joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)

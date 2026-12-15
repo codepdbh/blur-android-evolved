@@ -189,10 +189,10 @@ void traceCompileShader(){
 // Diagnostic forwarder for Blur's imports from the lifted binkw32: logs the
 // arguments and result of each export (the first calls, then every 200th up to 4000, then every 200000th) and
 // runs the lifted export. One entry serves all of them: the import slot being
-// called (lastImport) names the target; stdcall "_Name@N" gives the argument count.
+// called (h_import) names the target; stdcall "_Name@N" gives the argument count.
 std::map<uint32_t,std::pair<uint32_t,std::string>> tracedImports;   // import index -> lifted VA, name
 void traceForward(){
-    uint32_t index=(lastImport-importBase)/16;auto found=tracedImports.find(index);
+    uint32_t index=(recomp_cpu->h_import-importBase)/16;auto found=tracedImports.find(index);
     if(found==tracedImports.end())throw GuestStop("trace forward without target");
     const auto& [target,name]=found->second;
     auto at=name.rfind('@');uint32_t argc=at==std::string::npos?0:uint32_t(std::stoul(name.substr(at+1)))/4;

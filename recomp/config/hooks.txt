@@ -1,1 +1,2 @@
 # Blur: host hook sites (VA  reason)
+0x00755370  UI layer about to be drawn: full-screen veils follow the display width (blur_widescreen.c)

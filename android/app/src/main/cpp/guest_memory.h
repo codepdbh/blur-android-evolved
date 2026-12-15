@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <map>
+#include <mutex>
 #include <algorithm>
 
 // The guest's virtual address space, independent of host pointer values.
@@ -25,8 +26,10 @@ private:
     std::map<uint64_t,uint64_t> committed_;
     std::map<uint64_t,uint32_t> protection_;
     uint64_t page_=static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    mutable std::mutex mutex_;  // guest threads allocate and validate at once
     bool accessible(uint32_t va,uint64_t bytes,bool write)const{
         if(!bytes)return true;if(uint64_t(va)>=size||bytes>size-va)return false;
+        std::lock_guard<std::mutex> guard(mutex_);
         auto region=committed_.upper_bound(va);if(region==committed_.begin())return false;
         --region;if(uint64_t(va)+bytes>region->second)return false;
         for(uint64_t page=uint64_t(va)/page_*page_;page<uint64_t(va)+bytes;page+=page_){
@@ -35,9 +38,16 @@ private:
         }return true;
     }
 public:
-    GuestMemory() {
-        base_ = mmap(nullptr, size_t(size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    // fixed: the address compiled into the lifted code (RECOMP_MEM_BASE). Passed
+    // as a hint: kernels before 4.17 do not know MAP_FIXED_NOREPLACE, and a hint
+    // never replaces an existing mapping either.
+    explicit GuestMemory(uintptr_t fixed=0) {
+        base_ = mmap(reinterpret_cast<void*>(fixed), size_t(size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (base_ == MAP_FAILED) throw std::runtime_error("Guest address-space reservation failed");
+        if (fixed && base_ != reinterpret_cast<void*>(fixed)) {
+            munmap(base_, size_t(size)); base_ = MAP_FAILED;
+            throw std::runtime_error("The guest address space is already in use on this device");
+        }
     }
     GuestMemory(const GuestMemory&) = delete;
     GuestMemory& operator=(const GuestMemory&) = delete;
@@ -51,6 +61,7 @@ public:
     bool protect(uint32_t va,uint64_t bytes,uint32_t flags,uint32_t& previous){
         if(!bytes||uint64_t(va)>=size||bytes>size-va)return false;
         if(flags!=1&&flags!=2&&flags!=4&&flags!=8&&flags!=0x10&&flags!=0x20&&flags!=0x40&&flags!=0x80)return false;
+        std::lock_guard<std::mutex> guard(mutex_);
         uint64_t start=uint64_t(va)/page_*page_,end=(uint64_t(va)+bytes+page_-1)/page_*page_;
         auto region=committed_.upper_bound(start);if(region==committed_.begin())return false;
         --region;if(end>region->second)return false;
@@ -75,6 +86,7 @@ public:
         if (!start) throw std::invalid_argument("Guest null page cannot be committed");
         // Heap blocks share host pages. Committing a neighboring block must
         // preserve protections already applied to an existing page.
+        std::lock_guard<std::mutex> guard(mutex_);
         uint64_t cursor=start;auto existing=committed_.upper_bound(start);
         if(existing!=committed_.begin()){auto before=std::prev(existing);if(before->second>start)existing=before;}
         while(cursor<end){

@@ -205,10 +205,10 @@ void lstrlenW(){ret(arg(0)?uint32_t(wideString(arg(0)).size()):0,1);}
 void lstrcmpA(){auto a=guestString(arg(0)),b=guestString(arg(1));int r=std::strcmp(a.c_str(),b.c_str());ret(uint32_t(r<0?-1:r>0?1:0),2);}
 
 // ---- threads / sync ----
-// LONG InterlockedExchangeAdd(target, value): guest threads run one at a time.
-void interlockedExchangeAdd(){uint32_t target=arg(0),old=read32(target);write32(target,old+arg(1));ret(old,2);}
-// SwitchToThread: Blur's time-critical sound thread spins on it while idle; one
-// millisecond off the machine lets the loading threads run (its ring is 340 ms).
+// LONG InterlockedExchangeAdd(target, value)
+void interlockedExchangeAdd(){uint32_t value=arg(1);ret(interlocked(arg(0),[&](uint32_t v){return v+value;}),2);}
+// SwitchToThread: Blur's time-critical sound thread spins on it while idle; a
+// millisecond asleep keeps it from taking a core from the game (its ring is 340 ms).
 void switchToThread(){checkGuestProgress();yieldGuestMachine(1);ret(1,0);}
 // HANDLE OpenMutexA/OpenEventA(access, inherit, name): a fresh machine has no
 // such named object from another process.
