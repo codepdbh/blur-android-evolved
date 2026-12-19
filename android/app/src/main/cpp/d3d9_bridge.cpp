@@ -38,6 +38,13 @@ std::unordered_map<uint32_t,Object> objects;
 // setters/draws do not repeat the registry hash lookup. Never cache QI/refcounts.
 uint32_t hotDeviceAddress=0;IUnknown* hotDeviceNative=nullptr;
 std::map<IUnknown*,uint32_t> addresses;
+// Timestamp queries answered on the CPU. DXVK writes a GPU timestamp wherever
+// the query ends, often inside a render pass, and the Adreno 610 driver hangs
+// the GPU now and then ("GPU hang detected" in kgsl, three in a row lose the
+// device). Blur only times its frames with them. An event query backs each
+// one, so references and Release behave as for any other query.
+struct EmulatedQuery {D3DQUERYTYPE type;uint64_t stamp=0;};
+std::unordered_map<uint32_t,EmulatedQuery> emulatedQueries;
 void* guestBase;
 uint32_t (*allocateGuest)(uint32_t);
 void (*freeGuest)(uint32_t);
@@ -76,7 +83,7 @@ template<class T>T* nativeObject(uint32_t address){
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
 void dropTextureMirrors(uint32_t address);   // d3d9_locks.inc
 void retireGuestObject(uint32_t address){
-    dropTextureMirrors(address);
+    dropTextureMirrors(address);emulatedQueries.erase(address);
     if(address==hotDeviceAddress){hotDeviceAddress=0;hotDeviceNative=nullptr;}
     auto found=objects.find(address);if(found==objects.end())return;
     uint32_t table;std::memcpy(&table,pointer(address),4);
@@ -197,7 +204,7 @@ void configureD3D9Bridge(void* base,uint32_t (*allocator)(uint32_t),void (*deall
 void shutdownD3D9Bridge(){
     hotDeviceAddress=0;hotDeviceNative=nullptr;
     for(auto& lock:resourceLocks)if(!lock.second.mirrored)freeGuest(lock.second.guest);resourceLocks.clear();
-    dropTextureMirrors(0);
+    dropTextureMirrors(0);emulatedQueries.clear();
     for(uint32_t kind=15;kind;--kind)for(auto it=objects.begin();it!=objects.end();){
         if(static_cast<uint32_t>(it->second.kind)!=kind){++it;continue;}
         auto object=it->second;for(uint32_t n=0;n<object.references;++n)object.native->Release();
@@ -416,6 +423,16 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
         if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+    if(kind==12){auto emulated=emulatedQueries.find(args[0]);
+        if(emulated!=emulatedQueries.end()){auto& query=emulated->second;const uint32_t bytes=query.type==D3DQUERYTYPE_TIMESTAMPDISJOINT||query.type==D3DQUERYTYPE_OCCLUSION?4:8;
+            if(method==4){*argumentCount=1;return query.type;}
+            if(method==5){*argumentCount=1;return bytes;}
+            if(method==6){*argumentCount=2;
+                if(query.type==D3DQUERYTYPE_TIMESTAMP&&(args[1]&D3DISSUE_END))query.stamp=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                return D3D_OK;}
+            if(method==7){*argumentCount=4;uint64_t value=query.type==D3DQUERYTYPE_TIMESTAMP?query.stamp:query.type==D3DQUERYTYPE_TIMESTAMPFREQ?1000000000ull:query.type==D3DQUERYTYPE_OCCLUSION?4096:0;
+                if(args[1]&&args[2])std::memcpy(pointer(args[1]),&value,std::min<uint32_t>(args[2],bytes));
+                return S_OK;}}}
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
 }

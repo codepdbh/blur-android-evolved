@@ -77,6 +77,22 @@ inline void workerPlacement(uint32_t id,int32_t priority){
     setGuestNice(gettid(),priority);
     char name[16];std::snprintf(name,sizeof name,"blur-guest-%u",id);prctl(PR_SET_NAME,name);
 }
+// Threads of this process with the given name (/proc/self/task/*/comm).
+#include <dirent.h>
+#include <cstring>
+#include <vector>
+inline std::vector<pid_t> threadsNamed(const char* name){
+    std::vector<pid_t> found;
+    if(DIR* tasks=opendir("/proc/self/task")){
+        while(dirent* entry=readdir(tasks)){
+            if(entry->d_name[0]<'0'||entry->d_name[0]>'9')continue;
+            char path[64],comm[32]={};std::snprintf(path,sizeof path,"/proc/self/task/%s/comm",entry->d_name);
+            if(FILE* input=std::fopen(path,"r")){if(std::fgets(comm,sizeof comm,input)){comm[std::strcspn(comm,"\n")]=0;if(!std::strcmp(comm,name))found.push_back(pid_t(std::atoi(entry->d_name)));}std::fclose(input);}
+        }
+        closedir(tasks);
+    }
+    return found;
+}
 // APerformanceHint is API 33 in the NDK headers' sense; this APK starts at API 29.
 class FrameWorkHint {
     using Manager=struct APerformanceHintManager;
@@ -92,10 +108,18 @@ public:
             auto getManager=library?reinterpret_cast<Manager*(*)()>(dlsym(library,"APerformanceHint_getManager")):nullptr;
             auto create=library?reinterpret_cast<Session*(*)(Manager*,const int32_t*,size_t,int64_t)>(dlsym(library,"APerformanceHint_createSession")):nullptr;
             report_=library?reinterpret_cast<int(*)(Session*,int64_t)>(dlsym(library,"APerformanceHint_reportActualWorkDuration")):nullptr;
-            int32_t self=gettid();
+            // DXVK's CS thread records every frame's Vulkan commands: after the
+            // game's main thread, the frame's critical path. It joins the fast
+            // cores and the frame hints (named by android/dxvk/0006).
+            std::vector<int32_t> threads{int32_t(gettid())};
+            CorePolicy policy=CorePolicy::none;const cpu_set_t& fast=performanceCores(&policy);
+            for(pid_t thread:threadsNamed("dxvk-cs")){
+                threads.push_back(thread);
+                if(policy!=CorePolicy::none)sched_setaffinity(thread,sizeof fast,&fast);
+            }
             Manager* manager=getManager?getManager():nullptr;
-            if(manager&&create&&report_)session_=create(manager,&self,1,targetNanoseconds);
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","ADPF frame hints: %s",session_?"on":"not available");
+            if(manager&&create&&report_)session_=create(manager,threads.data(),threads.size(),targetNanoseconds);
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","ADPF frame hints: %s (%zu threads)",session_?"on":"not available",threads.size());
         }
         if(session_&&workNanoseconds>0)report_(session_,workNanoseconds);
     }

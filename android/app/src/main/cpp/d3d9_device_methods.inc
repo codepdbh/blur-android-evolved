@@ -110,4 +110,9 @@ case 114:{*argumentCount=4;return device->GetPixelShaderConstantB(static_cast<UI
 case 115:{*argumentCount=4;return device->DrawRectPatch(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<const D3DRECTPATCH_INFO*>(pointer(args[3])));}
 case 116:{*argumentCount=4;return device->DrawTriPatch(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<const D3DTRIPATCH_INFO*>(pointer(args[3])));}
 case 117:{*argumentCount=2;return device->DeletePatch(static_cast<UINT>(args[1]));}
-case 118:{*argumentCount=3;IDirect3DQuery9* object2=nullptr;HRESULT status=device->CreateQuery(static_cast<D3DQUERYTYPE>(args[1]),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::Query):0);return status;}
+case 118:{*argumentCount=3;noteFeature("query type",args[1],0);
+    // occl_cpu: diagnostic only (are occlusion queries what hangs the Adreno 610?); answers "visible".
+    if((!testFlag("gpu_timestamps")&&(args[1]==D3DQUERYTYPE_TIMESTAMP||args[1]==D3DQUERYTYPE_TIMESTAMPDISJOINT||args[1]==D3DQUERYTYPE_TIMESTAMPFREQ))||(args[1]==D3DQUERYTYPE_OCCLUSION&&testFlag("occl_cpu"))){
+        if(!args[2])return D3D_OK;IDirect3DQuery9* backing=nullptr;HRESULT status=device->CreateQuery(D3DQUERYTYPE_EVENT,&backing);
+        uint32_t address=SUCCEEDED(status)?wrap(backing,Kind::Query):0;if(address)emulatedQueries[address]=EmulatedQuery{static_cast<D3DQUERYTYPE>(args[1])};
+        write(args[2],address);return status;}IDirect3DQuery9* object2=nullptr;HRESULT status=device->CreateQuery(static_cast<D3DQUERYTYPE>(args[1]),args[2]?&object2:nullptr);if(args[2])write(args[2],SUCCEEDED(status)?wrap(object2,Kind::Query):0);return status;}

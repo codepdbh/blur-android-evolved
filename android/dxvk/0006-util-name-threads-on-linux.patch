@@ -1,0 +1,20 @@
+--- a/src/util/platform/util_env_linux.cpp
++++ b/src/util/platform/util_env_linux.cpp
+@@ -4,6 +4,7 @@
+ #include <filesystem>
+ #include <unistd.h>
+ #include <limits.h>
++#include <sys/prctl.h>
+ 
+ namespace dxvk::env {
+ 
+@@ -17,6 +18,9 @@
+   
+   
+   void setThreadName(const std::string& name) {
++    // Android: the game finds its CS thread by this name to keep it on the
++    // fast cores and in the system's frame-time hints (15 characters at most).
++    prctl(PR_SET_NAME, name.substr(0, 15).c_str(), 0, 0, 0);
+   }
+ 
+ 

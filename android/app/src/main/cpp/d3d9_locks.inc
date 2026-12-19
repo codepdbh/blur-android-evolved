@@ -23,6 +23,7 @@ bool blockCompressed(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFM
 // (decoded) level is locked, written and unlocked at the guest's unlock, and
 // only if the guest changed the bytes: Blur relocks the levels of a track's
 // textures to read them back, which costs nothing this way.
+void recordLockTime(const char* key,std::chrono::steady_clock::time_point started);
 HRESULT lockCompressed(uint32_t address,uint32_t subresource,const RECT* rect,uint32_t flags,uint32_t output){
     auto view=compressionView(address);
     if(subresource){view.level=subresource%32;view.face=subresource/32;}
@@ -34,7 +35,8 @@ HRESULT lockCompressed(uint32_t address,uint32_t subresource,const RECT* rect,ui
         throw std::runtime_error("Compressed lock rectangle must follow block boundaries");
     uint32_t pitch=texture.pitch(view.level),rows=(region.bottom-region.top+3)/4,bytes=((region.right-region.left+3)/4)*texture.blockBytes();
     uint32_t temporary=allocateGuest(pitch*rows),offset=(region.top/4)*pitch+(region.left/4)*texture.blockBytes();
-    texture.acquire(view.face,view.level);auto& raw=texture.bytes(view.face,view.level);
+    {auto started=std::chrono::steady_clock::now();texture.acquire(view.face,view.level);recordLockTime("dxt acquire (file read)",started);}
+    auto& raw=texture.bytes(view.face,view.level);
     for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*pitch,raw.data()+offset+row*pitch,bytes);
     resourceLocks.emplace(lockKey(address,subresource),ResourceLock{nullptr,temporary,pitch*rows,pitch,bytes,rows,flags,view,region});
     write(output,pitch);write(output+4,temporary);return D3D_OK;
@@ -87,6 +89,7 @@ bool copyLockBack(uint32_t address,uint32_t subresource){
         if(!texture.dropped(data.compressed.level)&&(changed||(fresh&&!(data.flags&D3DLOCK_READONLY)))){
             uint32_t width=texture.mipWidth(data.compressed.level),height=texture.mipHeight(data.compressed.level);
             bool whole=data.rectangle.left==0&&data.rectangle.top==0&&data.rectangle.right==static_cast<LONG>(width)&&data.rectangle.bottom==static_cast<LONG>(height);
+            auto decodeStarted=std::chrono::steady_clock::now();
             D3DLOCKED_RECT native{};HRESULT status=lockNativeLevel(address,subresource,data.rectangle,whole,native);
             if(FAILED(status))throw std::runtime_error("Native lock of a decoded DXT level failed: "+std::to_string(uint32_t(status)));
             if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<static_cast<uint32_t>(data.rectangle.right-data.rectangle.left)*(texture.mode()==1?2:4))throw std::runtime_error("Invalid decoded texture pitch");
@@ -96,8 +99,9 @@ bool copyLockBack(uint32_t address,uint32_t subresource){
             else decodeDXTRect(texture.mode(),width,height,raw.data(),raw.size(),uint32_t(data.rectangle.left),uint32_t(data.rectangle.top),
                           uint32_t(data.rectangle.right),uint32_t(data.rectangle.bottom),target,uint32_t(native.Pitch));
             unlockNativeLevel(address,subresource);
+            char key[48];std::snprintf(key,sizeof key,"dxt decode %ux%u",width,height);recordLockTime(key,decodeStarted);
         }
-        texture.release(data.compressed.face,data.compressed.level,changed);
+        {auto started=std::chrono::steady_clock::now();texture.release(data.compressed.face,data.compressed.level,changed);recordLockTime("dxt release (file write)",started);}
         return false;
     }
     {static unsigned logged=0;if(planeLocks.count(lockKey(address,subresource))&&logged<60){static std::map<uint64_t,uint32_t> lastHash;
@@ -235,6 +239,27 @@ HRESULT lockMirroredLevel(uint32_t address,uint32_t level,const D3DSURFACE_DESC&
     resourceLocks.emplace(lockKey(address,level),ResourceLock{native.pBits,mirror.guest+offset,mirror.pitch*lockRows,mirror.pitch,lockBytes,lockRows,flags,{},{},true});
     write(output,mirror.pitch);write(output+4,mirror.guest+offset);return D3D_OK;
 }
+// Test switches for A/B runs without a rebuild: words in files/blur_flags
+// (adb push), read once at the first use. Absent file: every switch off.
+bool testFlag(const char* name){
+    static const std::string words=[]{
+        std::string text;
+        if(FILE* input=std::fopen("/storage/emulated/0/Android/data/com.androidevolved.blur/files/blur_flags","r")){
+            char buffer[512];size_t n=std::fread(buffer,1,sizeof buffer-1,input);buffer[n]=0;text=std::string(" ")+buffer+" ";std::fclose(input);
+            for(char& c:text)if(c=='\n'||c=='\r'||c=='\t'||c==',')c=' ';
+            NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Test flags:%s",text.c_str());
+        }
+        return text;
+    }();
+    return words.find(std::string(" ")+name+" ")!=std::string::npos;
+}
+// Which D3D9 features the game uses, each logged once (GPU hang hunt on the
+// Adreno 610: kgsl reports "GPU hang detected" a few times per session).
+void noteFeature(const char* what,uint32_t a,uint32_t b){
+    static std::set<std::tuple<std::string,uint32_t,uint32_t>> seen;
+    if(seen.size()>400||!seen.insert({what,a,b}).second)return;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Feature %s %u %u",what,a,b);
+}
 // Lock timing by kind of resource (logged every 10 s, the 8 costliest): which
 // locks make the native side wait for DXVK's CS thread or the GPU.
 void recordLockTime(const char* key,std::chrono::steady_clock::time_point started){
@@ -323,6 +348,12 @@ template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t of
     if((desc.Usage&streaming)==streaming&&!entry.mirror){
         entry.mirror=allocateGuest(desc.Size);std::memset(pointer(entry.mirror),0,desc.Size);
     }
+    // Blur locks a 128 KB streaming buffer whole with no flags ~18 times a
+    // second, and each lock waited ~3.6 ms for the GPU to finish its last
+    // draw. The copy above holds the whole buffer and the unlock writes the
+    // whole locked range, so a fresh (discarded) buffer ends up identical.
+    if(entry.mirror&&!(flags&(D3DLOCK_NOOVERWRITE|D3DLOCK_READONLY|D3DLOCK_DISCARD))&&offset==0&&(!size||size==desc.Size)&&!testFlag("vb_nodiscard"))
+        flags|=D3DLOCK_DISCARD;
     auto lockStarted=std::chrono::steady_clock::now();
     void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
     {char key[96];std::snprintf(key,sizeof key,"%s %u pool%u use%x fl%x%s",std::is_same_v<Desc,D3DVERTEXBUFFER_DESC>?"vb":"ib",desc.Size,desc.Pool,desc.Usage,flags,size&&size<desc.Size?" part":"");recordLockTime(key,lockStarted);}

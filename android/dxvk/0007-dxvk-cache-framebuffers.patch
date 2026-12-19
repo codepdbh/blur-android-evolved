@@ -1,0 +1,77 @@
+--- a/src/util/rc/util_rc.h
++++ b/src/util/rc/util_rc.h
+@@ -26,6 +26,13 @@
+     uint32_t decRef() {
+       return --m_refCount;
+     }
++
++    /**
++     * \brief Current reference count
++     */
++    uint32_t refCount() const {
++      return m_refCount.load();
++    }
+     
+   private:
+     
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1093,6 +1093,14 @@
+     
+     DxvkRenderTargetLayouts m_rtLayouts = { };
+ 
++    // Framebuffers of recent render target sets. Blur switches render
++    // targets dozens of times a frame, and each new VkFramebuffer cost
++    // the Adreno driver an allocation, a memset and a free.
++    std::array<Rc<DxvkFramebuffer>, 16> m_framebufferCache;
++    uint32_t                            m_framebufferNext = 0;
++
++    Rc<DxvkFramebuffer> lookupFramebuffer(const DxvkRenderTargets& targets);
++
+     VkPipeline m_gpActivePipeline = VK_NULL_HANDLE;
+     VkPipeline m_cpActivePipeline = VK_NULL_HANDLE;
+ 
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -4490,7 +4490,7 @@
+ 
+       this->spillRenderPass(true);
+ 
+-      auto fb = m_device->createFramebuffer(m_state.om.renderTargets);
++      auto fb = this->lookupFramebuffer(m_state.om.renderTargets);
+       this->updateRenderTargetLayouts(fb, m_state.om.framebuffer);
+ 
+       m_state.gp.state.ms.setSampleCount(fb->getSampleCount());
+@@ -4511,6 +4511,32 @@
+   }
+ 
+ 
++  Rc<DxvkFramebuffer> DxvkContext::lookupFramebuffer(const DxvkRenderTargets& targets) {
++    for (auto& entry : m_framebufferCache) {
++      if (entry == nullptr)
++        continue;
++
++      if (entry->hasTargets(targets))
++        return entry;
++
++      // A target only this cached framebuffer still holds is gone
++      // from the game: let its image go too.
++      bool orphaned = false;
++
++      for (uint32_t i = 0; i < entry->numAttachments() && !orphaned; i++)
++        orphaned = entry->getAttachment(i).view->refCount() <= 1;
++
++      if (orphaned && entry->refCount() <= 1)
++        entry = nullptr;
++    }
++
++    auto fb = m_device->createFramebuffer(targets);
++    m_framebufferCache[m_framebufferNext] = fb;
++    m_framebufferNext = (m_framebufferNext + 1) % m_framebufferCache.size();
++    return fb;
++  }
++
++
+   void DxvkContext::applyRenderTargetLoadLayouts() {
+     for (uint32_t i = 0; i < MaxNumRenderTargets; i++)
+       m_state.om.renderPassOps.colorOps[i].loadLayout = m_rtLayouts.color[i];
