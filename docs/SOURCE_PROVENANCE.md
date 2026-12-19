@@ -11,8 +11,10 @@ it is compiled into the distributable APK or committed to this repository.
 | Analysis/deobfuscation scripts | Written for this project | Yes | `scripts/` |
 | Lift driver, seed scripts, x87 flag fix | codepdbh/nfsmwpc-recompiled (author's own project) | Yes | Adapted copies, see headers |
 | pcrecomp + NFS patches 0001–0014 | sp00nznet/pcrecomp (MIT) at `35548b8d`, patches from codepdbh/nfsu2-recompiled | Tool + runtime headers | `work/pcrecomp` branch `blur-patched` |
+| pcrecomp patches for Blur 0001–0018 | Written for this project, on top of the NFS series | Yes | `recomp/patches/` |
 | Android runtime (Win32 HLE, D3D9 bridge, audio, input, launcher) | codepdbh NFS ports (author's own) | Yes | Adapted per subsystem; see NFS_REUSE_AUDIT.md |
 | DXVK native 1.9.2b + Android patches | Joshua-Ashton/dxvk-native (zlib) via nfsu2 `ports/dxvk_android` | Yes (binary in APK) | Wine-derived headers LGPL-2.1+ |
+| DXVK patches for Blur 0001–0012 | Written for this project, on top of the Android patches | Yes | `android/dxvk/` |
 | libadrenotools | bylaws/libadrenotools (BSD-2-Clause) | Yes (arm64) | No driver bundled |
 | App icon `icono.png` | Supplied by the project author | Yes | |
 | **BlurRebuilt** (uKER) | Built on the **leaked Bizarre Creations source** (its AGENTS.md: "tools shipped with the leaked source") plus the proprietary Demonware SDK; no license file | **No** | Not used as code. Not copied. Consulted only for its own high-level documentation where explicitly cited |
