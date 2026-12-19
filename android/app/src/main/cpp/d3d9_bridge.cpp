@@ -277,6 +277,7 @@ bool d3d9StateUnchanged(const void* thread,uint32_t token,const uint32_t* args,u
 uint64_t d3d9TakeSkippedCalls(){auto count=stateFilter::skipped;stateFilter::skipped=0;return count;}
 uint32_t dispatchGuestD3D9(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     drawDump::before((token-methodBase)/4096,(token&4095u)/16,args);
+    firstDraws::before((token-methodBase)/4096,(token&4095u)/16,args);
     const uint32_t result=dispatchD3D9Method(token,args,argumentCount);
     stateFilter::note(thread,(token-methodBase)/4096,(token&4095u)/16,args,result);return result;
 }

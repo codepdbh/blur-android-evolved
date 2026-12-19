@@ -66,6 +66,17 @@ public final class LauncherActivity extends Activity {
         checkUpdates(false);
         String updated = ReleaseUpdates.pendingWhatsNew(this);
         if (updated != null) showWhatsNew(updated);
+        if (saved == null && testFlag("autoplay")) launch();
+    }
+
+    /** A word of files/blur_flags, the test switches the native code reads too. */
+    private boolean testFlag(String name) {
+        java.io.File folder = getExternalFilesDir(null);
+        if (folder == null) return false;
+        try (java.util.Scanner words = new java.util.Scanner(new java.io.File(folder, "blur_flags"))) {
+            while (words.hasNext()) if (words.next().equals(name)) return true;
+        } catch (java.io.IOException ignored) { }
+        return false;
     }
 
     /** First launch after an update: the installed version's release notes from GitHub. */

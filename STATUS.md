@@ -39,23 +39,23 @@ What was found on the way:
   each one left out through boot, menus and a race: no difference.
 * Sleeping in the job queue's wait instead of polling made the waits longer
   (2.7 against 1.9 ms a frame): not used.
+* The GPU hung in about 8% of the cold starts (13 of 167 with the old render pass
+  wait), ~2 s into the intro; the lost device closed the game. A process either
+  never hung or hung four times in a row within 0.1 s, on the first frames of
+  the first movie. The game's commands were the same in a start that hung and in
+  good ones (flag `first_draws`). Own memory for the render targets, clearing
+  the stencil with the depth, and warming up the GPU first did not prevent it.
+  The one hang with GPU breadcrumbs stopped at the movie's full screen quad,
+  drawn with the depth test on. Now that quad is drawn without the depth buffer
+  (flag `movie_depth` goes back) and the render pass wait names the attachment
+  accesses (DXVK 0013, flag `rp_wait_only` goes back): 150 cold starts, no hang
+  in the kernel log. The intro looks the same; two races gave 31.3 and 30.7 FPS.
+  Why the GPU stops at that draw is not known.
 
 Open:
 
-* The GPU still hangs in some cold starts, ~2 s into the intro, and once at the
-  start of a race; the lost device closes the game. The status kgsl logs
-  (00E305E5) has the rasterizer, LRZ and depth/colour blocks busy and the
-  shader cores idle. 120 cold starts, 40 of each kind interleaved, hangs
-  counted in the kernel log: 5 with a wait after each render pass that names no
-  accesses, 1 without a wait, 0 when the wait names the colour and depth
-  accesses. That last one is the default on Adreno (DXVK 0013), but a later
-  start hung with it too: it makes the hang rarer at best. Same APK, two races
-  each: 30.8 and 30.9 FPS against 29.1 and 30.0 with the old wait (flag
-  `rp_wait_only`).
-  A process either never hangs or hangs four times in a row within 0.1 s, from
-  its 23rd or 24th submission on: that looks like a bad state from the start,
-  not like an occasional race between passes. Being tested: render targets with
-  their own memory (flag `dedicated_targets`).
+* One device loss happened at the start of a race, not in a movie. The change
+  above does not touch that draw; race starts are still being repeated.
 * In some races the loose plants on the track are drawn bright orange. Their
   colour comes from a light probe the game sets per plant (`g_SHNode`, vertex
   constants c37-c39). Not captured yet; the flag `draw_dump` records a frame's
