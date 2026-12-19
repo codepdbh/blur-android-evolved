@@ -343,6 +343,8 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             IDirect3DDevice9* device=nullptr;// Guest threads now call D3D9 in parallel, serialised by d3dMutex; the Android
             // surface callbacks reach the swap chain from the UI thread. MULTITHREADED makes
             // DXVK lock every entry point itself as well (an uncontended mutex per call).
+            if(testFlag("gpu_markers"))setenv("DXVK_ANDROID_MARKERS","1",1);
+            if(testFlag("no_rp_barrier"))setenv("DXVK_ANDROID_RP_BARRIER","0",1);   // A/B of the Adreno render pass wait   // DXVK breadcrumbs: which render pass hung the GPU
             HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4]|D3DCREATE_MULTITHREADED,&parameters,&device);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 backbuffer %ux%u CreateDevice result=%08x",parameters.BackBufferWidth,parameters.BackBufferHeight,uint32_t(status));
             // Without a device the game carries on and faults later in its own
