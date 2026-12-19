@@ -26,9 +26,9 @@ final class GameOptions {
             ONLINE_LOGIN = "online_login", TEXTURE_DETAIL = "texture_detail";
 
     static final Option[] ALL = {
-            new Option(RESOLUTION, "Resolución interna", "75",
-                    new String[] {"100", "75", "50", "720", "540", "480", "360", "300", "240"},
-                    new String[] {"Nativa · máxima calidad", "75% · equilibrada", "50% · rendimiento",
+            new Option(RESOLUTION, "Resolución interna", "auto",
+                    new String[] {"auto", "100", "75", "50", "720", "540", "480", "360", "300", "240"},
+                    new String[] {"Automático · según el teléfono", "Nativa · máxima calidad", "75% · equilibrada", "50% · rendimiento",
                             "720p · adaptada a la pantalla", "540p · equilibrada", "480p · rendimiento", "360p · alto rendimiento",
                             "300p · muy alto rendimiento", "240p · máximo rendimiento"}),
             new Option(FPS, "Límite de FPS", "60",
@@ -93,10 +93,8 @@ final class GameOptions {
             case "half": return 1;
             case "quarter": return 2;
             default:
-                ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-                ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-                if (manager != null) manager.getMemoryInfo(memory);
-                return memory.totalMem > 0 && memory.totalMem < 6L * 1024 * 1024 * 1024 ? 1 : 0;
+                long total = totalMemory(context);
+                return total > 0 && total < 6L * 1024 * 1024 * 1024 ? 1 : 0;
         }
     }
 
@@ -117,9 +115,46 @@ final class GameOptions {
         return prefs(context).getString(LANGUAGE, "English");
     }
 
+    /** SoCs whose GPU does not keep up at 75% of a 1080p screen (Adreno 610/613, Mali-G52/G57 MC2, PowerVR GE8320...). */
+    static final String[] WEAK_GPU_SOCS = {"MT6855", "MT6765", "MT6762", "MT6768", "MT6769", "MT6785",
+            "MT6789", "MT6833", "MT6835", "T606", "T612", "T616", "T618", "UMS9230", "SC9863", "SM6225", "SM4350",
+            "SM4450", "SM6115", "SM6125", "SM4250", "S5E3830"};
+
+    static boolean weakGpu() {
+        if (android.os.Build.VERSION.SDK_INT < 31 || android.os.Build.SOC_MODEL == null) return false;
+        String soc = android.os.Build.SOC_MODEL.toUpperCase(java.util.Locale.ROOT);
+        for (String model : WEAK_GPU_SOCS) if (soc.contains(model)) return true;
+        return false;
+    }
+
+    static long totalMemory(Context context) {
+        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+        if (manager != null) manager.getMemoryInfo(memory);
+        return memory.totalMem;
+    }
+
+    /**
+     * Automatic resolution, by the phone's memory (which follows its class: a 4 GB phone has an
+     * Adreno 610, Mali-G52 or PowerVR GE8320 class GPU). On the 3.7 GB Redmi Note 8 the 75% default
+     * (1756x810) kept the GPU busy 40-48 ms a frame in the menus and left 50 MB of memory free in a
+     * race, where the Adreno driver now and then lost the device.
+     */
+    static String automaticResolution(Context context) {
+        long total = totalMemory(context), gb = 1024L * 1024 * 1024;
+        if (weakGpu() || (total > 0 && total < 9 * gb / 2)) return "540";
+        if (total <= 0) return "720";
+        if (total < 7 * gb) return "720";
+        return "1080";
+    }
+
     /** Render size for the selected resolution on a display of width × height (landscape). */
     static int[] renderSize(Context context, int width, int height) {
         String value = get(context, RESOLUTION);
+        if (value.equals("auto")) {
+            value = automaticResolution(context);
+            if (Integer.parseInt(value) >= height) value = "100";
+        }
         if (!value.equals("100") && !value.equals("75") && !value.equals("50")) {   // a height in lines
             int renderHeight = Integer.parseInt(value);
             return new int[] {Math.round((width * (float) renderHeight / height) / 2f) * 2, renderHeight};

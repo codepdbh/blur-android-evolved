@@ -1,3 +1,4 @@
+blur_hot_text_begin
 sub_00847000
 _ZN12_GLOBAL__N_113soundCallbackEP18AAudioStreamStructPvS2_i
 sub_00555C20
@@ -4304,3 +4305,4 @@ _ZNK4dxvk2vk9Presenter4infoEv
 _ZNSt6__ndk18ios_base4initEPv
 __dynamic_cast
 __aarch64_ldadd4_rel
+blur_hot_text_end

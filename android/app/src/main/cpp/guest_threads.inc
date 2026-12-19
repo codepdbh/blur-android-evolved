@@ -5,6 +5,7 @@ struct GuestThread {
     pthread_t native{};
     uint32_t id{},handle{},start{},parameter{},stack{},tib{},exitCode=259,suspended{};
     int32_t priority=0;
+    std::atomic<pid_t> tid{0};
     bool started=false,done=false;
     bool timer=false;
     std::atomic<bool> terminateRequested{false};uint32_t terminateCode=0;
@@ -164,9 +165,9 @@ void exitThread(){
     throw GuestThreadExit{arg(0)};
 }
 void* guestThreadEntry(void* context){
-    stayOnPerformanceCores();
     insideGuestThread=true;
     auto& thread=*static_cast<GuestThread*>(context);
+    workerPlacement(thread.id,thread.priority);thread.tid=gettid();
     currentGuestThread=&thread;
     std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=thread.id;
     GuestCpuScope cpu(thread.id);currentTrace();
@@ -219,7 +220,9 @@ void setThreadPriority(){
     if(priority< -2&&priority!= -15){lastError=87;ret(0,2);return;}if(priority>2&&priority!=15){lastError=87;ret(0,2);return;}
     auto thread=threadHandles.find(handle);
     if(thread==threadHandles.end()){lastError=6;ret(0,2);return;}
-    thread->second->priority=priority;ret(1,2);
+    thread->second->priority=priority;
+    if(pid_t tid=thread->second->tid.load())setGuestNice(tid,priority);
+    ret(1,2);
 }
 void threadExitCode(){auto thread=threadHandles.find(arg(0));if(thread==threadHandles.end()){lastError=6;ret(0,2);return;}write32(arg(1),thread->second->exitCode);ret(1,2);}
 void waitThread(){

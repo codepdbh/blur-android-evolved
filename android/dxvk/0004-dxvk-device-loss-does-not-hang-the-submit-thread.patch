@@ -1,0 +1,35 @@
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,6 +1,10 @@
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
+ 
++// Android: told when the GPU loses the device, so the game can stop instead of
++// drawing nothing forever (blur_android guest_runtime.cpp).
++extern "C" void dxvkAndroidDeviceLost(int status) __attribute__((weak));
++
+ namespace dxvk {
+   
+   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device)
+@@ -128,7 +132,11 @@
+       } else if (status == VK_ERROR_DEVICE_LOST || entry.submit.cmdList != nullptr) {
+         Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+         m_lastError = status;
+-        m_device->waitForIdle();
++        // Not waitForIdle() here: it waits for this very thread to empty the
++        // submit queue, with m_mutex held, and every DXVK thread then hung on
++        // m_mutex (Adreno 610 device losses froze the game instead of ending it).
++        if (dxvkAndroidDeviceLost)
++          dxvkAndroidDeviceLost(int(status));
+       }
+ 
+       m_submitQueue.pop();
+@@ -168,6 +176,8 @@
+       if (status != VK_SUCCESS) {
+         Logger::err(str::format("DxvkSubmissionQueue: Failed to sync fence: ", status));
+         m_lastError = status;
++        if (dxvkAndroidDeviceLost)
++          dxvkAndroidDeviceLost(int(status));
+         m_device->waitForIdle();
+       }
+ 

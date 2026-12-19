@@ -1,0 +1,347 @@
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -390,7 +390,7 @@
+      * command lists recorded on another thread.
+      * \param [in] chunk The chunk to dispatch
+      */
+-    void dispatchChunk(DxvkCsChunkRef&& chunk);
++    uint64_t dispatchChunk(DxvkCsChunkRef&& chunk);
+     
+     /**
+      * \brief Synchronizes with the thread
+@@ -401,6 +401,23 @@
+      * \ref flush.
+      */
+     void synchronize();
++
++    /**
++     * \brief Waits until the chunk with this sequence number ran
++     *
++     * Sequence numbers count dispatched chunks from 1. Waiting for
++     * the last chunk that used a resource, not for the whole queue,
++     * lets a lock of an idle resource skip most of the work queued.
++     * \param [in] seq Sequence number returned by \ref dispatchChunk
++     */
++    void synchronize(uint64_t seq);
++
++    /**
++     * \brief Sequence number of the last chunk dispatched
++     */
++    uint64_t lastSequenceNumber() const {
++      return m_chunksDispatched.load();
++    }
+     
+     /**
+      * \brief Checks whether the worker thread is busy
+@@ -424,6 +441,9 @@
+     dxvk::condition_variable    m_condOnSync;
+     std::queue<DxvkCsChunkRef>  m_chunksQueued;
+     std::atomic<uint32_t>       m_chunksPending = { 0u };
++    std::atomic<uint64_t>       m_chunksDispatched = { 0ull };
++    std::atomic<uint64_t>       m_chunksExecuted = { 0ull };
++    uint32_t                    m_seqWaiters = 0u;
+     dxvk::thread                m_thread;
+     
+     void threadFunc();
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -111,13 +111,32 @@
+   }
+   
+   
+-  void DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
++  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
++    uint64_t seq;
++
+     { std::unique_lock<dxvk::mutex> lock(m_mutex);
+       m_chunksQueued.push(std::move(chunk));
+       m_chunksPending += 1;
++      seq = ++m_chunksDispatched;
+     }
+     
+     m_condOnAdd.notify_one();
++    return seq;
++  }
++
++
++  void DxvkCsThread::synchronize(uint64_t seq) {
++    if (m_chunksExecuted.load() >= seq)
++      return;
++
++    std::unique_lock<dxvk::mutex> lock(m_mutex);
++    m_seqWaiters += 1;
++
++    m_condOnSync.wait(lock, [this, seq] {
++      return m_chunksExecuted.load() >= seq;
++    });
++
++    m_seqWaiters -= 1;
+   }
+   
+   
+@@ -139,8 +158,10 @@
+       while (!m_stopped.load()) {
+         { std::unique_lock<dxvk::mutex> lock(m_mutex);
+           if (chunk) {
+-            if (--m_chunksPending == 0)
+-              m_condOnSync.notify_one();
++            m_chunksExecuted += 1;
++
++            if (--m_chunksPending == 0 || m_seqWaiters)
++              m_condOnSync.notify_all();
+             
+             chunk = DxvkCsChunkRef();
+           }
+--- a/src/d3d9/d3d9_common_buffer.h
++++ b/src/d3d9/d3d9_common_buffer.h
+@@ -162,6 +162,18 @@
+     */
+     inline void SetWrittenByGPU(bool state) { m_wasWrittenByGPU = state; }
+ 
++    /**
++     * \brief Last CS chunk whose commands use the mapping buffer
++     *
++     * Direct-mapped buffers are drawn from, which is not tracked:
++     * their locks still wait for the whole CS queue (~0).
++     */
++    inline uint64_t GetMappingBufferSequenceNumber() const {
++      return GetMapMode() == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT ? ~0ull : m_seq;
++    }
++
++    inline void TrackMappingBufferSequenceNumber(uint64_t seq) { m_seq = seq; }
++
+     inline uint32_t IncrementLockCount() { return ++m_lockCount; }
+     inline uint32_t DecrementLockCount() {
+       if (m_lockCount == 0)
+@@ -208,6 +220,7 @@
+     const D3D9_BUFFER_DESC      m_desc;
+     DWORD                       m_mapFlags;
+     bool                        m_wasWrittenByGPU = false;
++    uint64_t                    m_seq = 0ull;
+     bool                        m_uploadUsingStaging = false;
+ 
+     Rc<DxvkBuffer>              m_buffer;
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -322,6 +322,21 @@
+ 
+     bool WasWrittenByGPU(UINT Subresource) const { return m_wasWrittenByGPU.get(Subresource); }
+ 
++    /**
++     * \brief Last CS chunk whose commands use a subresource's mapping buffer
++     *
++     * 0: none yet. Lets a lock wait for that chunk only.
++     */
++    uint64_t GetMappingBufferSequenceNumber(UINT Subresource) const {
++      return Subresource < m_seqs.size() ? m_seqs[Subresource] : 0ull;
++    }
++
++    void TrackMappingBufferSequenceNumber(UINT Subresource, uint64_t Seq) {
++      if (Subresource >= m_seqs.size())
++        m_seqs.resize(std::max<size_t>(CountSubresources(), Subresource + 1), 0ull);
++      m_seqs[Subresource] = Seq;
++    }
++
+     void MarkAllWrittenByGPU() { m_wasWrittenByGPU.setAll(); }
+ 
+     void SetReadOnlyLocked(UINT Subresource, bool readOnly) { return m_readOnly.set(Subresource, readOnly); }
+@@ -456,6 +471,8 @@
+ 
+     D3D9SubresourceBitset         m_wasWrittenByGPU = { };
+ 
++    std::vector<uint64_t>         m_seqs;
++
+     D3D9SubresourceBitset         m_needsUpload = { };
+ 
+     D3D9SubresourceBitset         m_uploadUsingStaging = { };
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -671,6 +671,7 @@
+ 
+     bool WaitForResource(
+       const Rc<DxvkResource>&                 Resource,
++            uint64_t                          SequenceNumber,
+             DWORD                             MapFlags);
+ 
+     /**
+@@ -749,7 +750,7 @@
+ 
+     void CreateConstantBuffers();
+ 
+-    void SynchronizeCsThread();
++    void SynchronizeCsThread(uint64_t SequenceNumber = ~0ull);
+ 
+     void Flush();
+ 
+@@ -955,6 +956,19 @@
+ 
+     void EmitCsChunk(DxvkCsChunkRef&& chunk);
+ 
++  public:
++
++    /**
++     * \brief Sequence number of the CS chunk being recorded
++     *
++     * A command emitted now runs in this chunk.
++     */
++    uint64_t GetCurrentSequenceNumber() const {
++      return m_csSeqNum + 1;
++    }
++
++  private:
++
+     void FlushCsChunk() {
+       if (likely(!m_csChunk->empty())) {
+         EmitCsChunk(std::move(m_csChunk));
+@@ -1260,6 +1274,7 @@
+     DxvkCsThread                    m_csThread;
+     DxvkCsChunkRef                  m_csChunk;
+     bool                            m_csIsBusy = false;
++    uint64_t                        m_csSeqNum = 0ull;
+ 
+     std::atomic<int64_t>            m_availableMemory = { 0 };
+     std::atomic<int32_t>            m_samplerCount    = { 0 };
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -905,6 +905,7 @@
+     });
+ 
+     dstTexInfo->SetWrittenByGPU(dst->GetSubresource(), true);
++    dstTexInfo->TrackMappingBufferSequenceNumber(dst->GetSubresource(), GetCurrentSequenceNumber());
+ 
+     return D3D_OK;
+   }
+@@ -2667,6 +2668,8 @@
+       ](DxvkContext* ctx) {
+         ctx->copyBuffer(cDstBuffer, cOffset, cSrcBuffer, cOffset, cCopySize);
+       });
++
++      dst->TrackMappingBufferSequenceNumber(GetCurrentSequenceNumber());
+     }
+ 
+     dst->SetWrittenByGPU(true);
+@@ -4028,6 +4031,7 @@
+ 
+   bool D3D9DeviceEx::WaitForResource(
+   const Rc<DxvkResource>&                 Resource,
++        uint64_t                          SequenceNumber,
+         DWORD                             MapFlags) {
+     // Wait for the any pending D3D9 command to be executed
+     // on the CS thread so that we can determine whether the
+@@ -4038,8 +4042,10 @@
+       ? DxvkAccess::Write
+       : DxvkAccess::Read;
+ 
++    // Only up to the last chunk that used the resource: later work
++    // queued for the CS thread cannot change whether it is in use.
+     if (!Resource->isInUse(access))
+-      SynchronizeCsThread();
++      SynchronizeCsThread(SequenceNumber);
+ 
+     if (Resource->isInUse(access)) {
+       if (MapFlags & D3DLOCK_DONOTWAIT) {
+@@ -4215,10 +4221,12 @@
+         std::memset(physSlice.mapPtr, 0, physSlice.length);
+       }
+       else if (!skipWait) {
+-        if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappedBuffer, D3DLOCK_DONOTWAIT))
++        const uint64_t seq = pResource->GetMappingBufferSequenceNumber(Subresource);
++
++        if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappedBuffer, seq, D3DLOCK_DONOTWAIT))
+           pResource->EnableStagingBufferUploads(Subresource);
+ 
+-        if (!WaitForResource(mappedBuffer, Flags))
++        if (!WaitForResource(mappedBuffer, seq, Flags))
+           return D3DERR_WASSTILLDRAWING;
+       }
+     }
+@@ -4295,9 +4303,11 @@
+                 cPackedFormat);
+             }
+           });
++
++          pResource->TrackMappingBufferSequenceNumber(Subresource, GetCurrentSequenceNumber());
+         }
+ 
+-        if (!WaitForResource(mappedBuffer, Flags))
++        if (!WaitForResource(mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), Flags))
+           return D3DERR_WASSTILLDRAWING;
+       } else {
+         // If we are a new alloc, and we weren't written by the GPU
+@@ -4534,6 +4544,9 @@
+         slice.slice);
+     }
+ 
++    // The copy may read the mapping buffer: a later lock waits for it.
++    pResource->TrackMappingBufferSequenceNumber(Subresource, GetCurrentSequenceNumber());
++
+     if (pResource->IsAutomaticMip())
+       MarkTextureMipsDirty(pResource);
+ 
+@@ -4641,10 +4654,12 @@
+       const bool directMapping = pResource->GetMapMode() == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT;
+       const bool skipWait = (!wasWrittenByGPU && (usesStagingBuffer || readOnly || (noOverlap && !directMapping))) || noOverwrite;
+       if (!skipWait) {
+-        if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappingBuffer, D3DLOCK_DONOTWAIT))
++        const uint64_t seq = pResource->GetMappingBufferSequenceNumber();
++
++        if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappingBuffer, seq, D3DLOCK_DONOTWAIT))
+           pResource->EnableStagingBufferUploads();
+ 
+-        if (!WaitForResource(mappingBuffer, Flags))
++        if (!WaitForResource(mappingBuffer, seq, Flags))
+           return D3DERR_WASSTILLDRAWING;
+ 
+         pResource->SetWrittenByGPU(false);
+@@ -4705,6 +4720,7 @@
+ 
+     pResource->GPUReadingRange().Conjoin(pResource->DirtyRange());
+     pResource->DirtyRange().Clear();
++    pResource->TrackMappingBufferSequenceNumber(GetCurrentSequenceNumber());
+ 
+ 	  return D3D_OK;
+   }
+@@ -4737,7 +4753,7 @@
+ 
+ 
+   void D3D9DeviceEx::EmitCsChunk(DxvkCsChunkRef&& chunk) {
+-    m_csThread.dispatchChunk(std::move(chunk));
++    m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
+     m_csIsBusy = true;
+   }
+ 
+@@ -4760,15 +4776,20 @@
+   }
+ 
+ 
+-  void D3D9DeviceEx::SynchronizeCsThread() {
++  void D3D9DeviceEx::SynchronizeCsThread(uint64_t SequenceNumber) {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     // Dispatch current chunk so that all commands
+     // recorded prior to this function will be run
+-    FlushCsChunk();
++    if (SequenceNumber > m_csSeqNum)
++      FlushCsChunk();
+ 
+-    if (m_csThread.isBusy())
+-      m_csThread.synchronize();
++    if (SequenceNumber == ~0ull) {
++      if (m_csThread.isBusy())
++        m_csThread.synchronize();
++    } else if (SequenceNumber) {
++      m_csThread.synchronize(std::min(SequenceNumber, m_csSeqNum));
++    }
+   }
+ 
+ 
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -485,6 +485,7 @@
+     });
+     
+     dstTexInfo->SetWrittenByGPU(dst->GetSubresource(), true);
++    dstTexInfo->TrackMappingBufferSequenceNumber(dst->GetSubresource(), m_parent->GetCurrentSequenceNumber());
+ 
+     return D3D_OK;
+   }

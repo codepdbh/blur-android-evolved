@@ -215,6 +215,7 @@ final class Lang {
         // Game options (GameOptions).
         add("Resolución interna", "Internal resolution", "Resolução interna");
         add("Nativa · máxima calidad", "Native · best quality", "Nativa · máxima qualidade");
+        add("Automático · según el teléfono", "Automatic · by phone", "Automático · conforme o telefone");
         add("75% · equilibrada", "75% · balanced", "75% · equilibrada");
         add("50% · máximo rendimiento", "50% · best performance", "50% · máximo desempenho");
         add("720p · adaptada a la pantalla", "720p · fitted to the screen", "720p · ajustada à tela");

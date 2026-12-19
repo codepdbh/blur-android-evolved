@@ -88,7 +88,11 @@ void serviceGuestSound(){
             }
             object.maxPublishGap={};}}
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Audio producer: maxPublishGap=%.2f ms ring=%.2f ms",publishGapMs,ringMs);
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Audio mix: active=%u peak=%.4f clipped=%llu",active,double(peak),static_cast<unsigned long long>(clipped));
+    // Blur's DSP thread (0x00560000) counts its mixed blocks at 0x0113FBD8.
+    static uint32_t lastBlocks=0;static auto lastBlocksAt=std::chrono::steady_clock::now();
+    uint32_t blocks=memory&&memory->readable(0x0113FBD8u,4)?read32(0x0113FBD8u):0;auto blocksAt=std::chrono::steady_clock::now();
+    double blockRate=(blocks-lastBlocks)/std::max(1e-3,std::chrono::duration<double>(blocksAt-lastBlocksAt).count());lastBlocks=blocks;lastBlocksAt=blocksAt;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Audio mix: active=%u peak=%.4f clipped=%llu dspBlocks=%.0f/s",active,double(peak),static_cast<unsigned long long>(clipped),blockRate);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Audio health: xruns=%d buffer=%d/%d burst=%d rate=%u callbackPeak=%u us mode=%d",
         xruns,AAudioStream_getBufferSizeInFrames(soundStream),capacity,burst,soundMixer.rate,
         soundCallbackPeakUs.exchange(0,std::memory_order_relaxed),int(AAudioStream_getPerformanceMode(soundStream)));

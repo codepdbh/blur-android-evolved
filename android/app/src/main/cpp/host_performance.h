@@ -58,6 +58,25 @@ inline void stayOnPerformanceCores(bool mainThread=false){
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Guest thread affinity refused: errno %d",errno);
 }
 
+// Guest threads run in parallel: only the game's main thread keeps the fast cores
+// (and the display priority Android gives the activity's threads). The others
+// (the game's job workers, its audio DSP, loaders) inherited both from the thread
+// that created them, so seven busy threads queued on four cores and the main
+// thread waited its turn: 63% of a core in a race at 9 FPS on a Redmi Note 8.
+// They now go wherever the scheduler puts them, at the priority the game asked.
+#include <sys/resource.h>
+#include <sys/prctl.h>
+inline int guestNice(int32_t priority){
+    switch(priority){case 15:return -8;case 2:return -6;case 1:return -3;case 0:return 0;case -1:return 2;case -2:return 4;default:return 8;}
+}
+inline void setGuestNice(pid_t tid,int32_t priority){setpriority(PRIO_PROCESS,tid,guestNice(priority));}
+inline void workerPlacement(uint32_t id,int32_t priority){
+    cpu_set_t all;CPU_ZERO(&all);
+    for(unsigned cpu=0;cpu<CPU_SETSIZE&&cpu<64;++cpu)if(readCpuValue(cpu,"cpu_capacity")>0||readCpuValue(cpu,"cpufreq/cpuinfo_max_freq")>0)CPU_SET(cpu,&all);
+    if(CPU_COUNT(&all))sched_setaffinity(0,sizeof all,&all);
+    setGuestNice(gettid(),priority);
+    char name[16];std::snprintf(name,sizeof name,"blur-guest-%u",id);prctl(PR_SET_NAME,name);
+}
 // APerformanceHint is API 33 in the NDK headers' sense; this APK starts at API 29.
 class FrameWorkHint {
     using Manager=struct APerformanceHintManager;

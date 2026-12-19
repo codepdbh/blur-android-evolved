@@ -119,7 +119,77 @@ void releaseLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.
 // its scene luminance back this way); the next lock refreshes the copy.
 struct TextureMirror {uint32_t guest,pitch,rowBytes,rows;bool stale=true;};
 std::map<uint64_t,TextureMirror> textureMirrors;
+// Small read backs (Blur copies its 1x1 R32F scene luminance to system memory
+// every frame for the auto exposure) go round a ring of system-memory surfaces.
+// The lock then takes the newest copy the GPU has finished, a frame or two
+// old, instead of waiting for the whole frame to render: that wait was ~33 ms
+// of every race frame on an Adreno 610, a third of the game thread.
+struct Readback {uint32_t texture=0,level=0;std::array<IDirect3DSurface9*,3> ring{};std::array<bool,3> written{};unsigned next=0;bool delivered=false;};
+std::map<uint64_t,Readback> readbacks;   // by lockKey(texture,level); the guest's surface handles come and go
+void dropReadbacks(uint32_t address){   // a retired texture; 0: all of them
+    for(auto it=readbacks.begin();it!=readbacks.end();){
+        if(address&&it->second.texture!=address){++it;continue;}
+        for(auto* surface:it->second.ring)if(surface)surface->Release();it=readbacks.erase(it);
+    }
+}
+// The texture and level behind a guest surface handle.
+bool surfaceLevel(uint32_t surface,uint32_t& texture,uint32_t& level){
+    auto found=objects.find(surface);if(found==objects.end()||!found->second.parent)return false;
+    auto parent=objects.find(found->second.parent);if(parent==objects.end()||parent->second.kind!=Kind::Texture)return false;
+    auto* container=static_cast<IDirect3DTexture9*>(parent->second.native);
+    for(uint32_t candidate=0;candidate<container->GetLevelCount();++candidate){IDirect3DSurface9* native=nullptr;
+        if(FAILED(container->GetSurfaceLevel(candidate,&native)))continue;bool same=native==found->second.native;native->Release();
+        if(same){texture=found->second.parent;level=candidate;return true;}}
+    return false;
+}
+// GetRenderTargetData into a small system-memory level: queued, not waited for.
+bool queueReadback(IDirect3DDevice9* device,IDirect3DSurface9* source,uint32_t destination,HRESULT& status){
+    auto found=objects.find(destination);if(found==objects.end()||!found->second.parent||!source)return false;
+    auto* target=static_cast<IDirect3DSurface9*>(found->second.native);D3DSURFACE_DESC desc{};
+    if(FAILED(target->GetDesc(&desc))||desc.Pool!=D3DPOOL_SYSTEMMEM||desc.Width*desc.Height>1024)return false;
+    uint32_t texture=0,level=0;if(!surfaceLevel(destination,texture,level))return false;
+    auto it=readbacks.find(lockKey(texture,level));
+    if(it==readbacks.end()){
+        Readback readback;readback.texture=texture;readback.level=level;
+        for(auto& slot:readback.ring)if(FAILED(device->CreateOffscreenPlainSurface(desc.Width,desc.Height,desc.Format,D3DPOOL_SYSTEMMEM,&slot,nullptr))){
+            for(auto* surface:readback.ring)if(surface)surface->Release();return false;}
+        it=readbacks.emplace(lockKey(texture,level),readback).first;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Read back %ux%u fmt%u into texture %08x level %u: ring of %zu, no frame wait",desc.Width,desc.Height,desc.Format,texture,level,readback.ring.size());
+    }
+    auto& readback=it->second;status=device->GetRenderTargetData(source,readback.ring[readback.next]);
+    if(SUCCEEDED(status)){readback.written[readback.next]=true;readback.next=(readback.next+1)%readback.ring.size();}
+    return true;
+}
+// Before a lock of the texture level: the newest finished copy into the level.
+void resolveReadback(uint32_t texture,uint32_t level){
+    {auto it=readbacks.find(lockKey(texture,level));if(it==readbacks.end())return;
+        auto& readback=it->second;
+        // Each look at a copy costs a full wait for DXVK's CS thread (it syncs
+        // before mapping an idle resource): refresh the value one lock in 8,
+        // still several times a second for an exposure that adapts over seconds.
+        static unsigned locks=0;if(readback.delivered&&(++locks&7u))return;
+        const unsigned count=unsigned(readback.ring.size());
+        for(unsigned age=1;age<=count;++age){
+            unsigned slot=(readback.next+count-age)%count;if(!readback.written[slot])continue;
+            // Wait only the first time, when no older value exists yet.
+            DWORD flags=D3DLOCK_READONLY|(readback.delivered?D3DLOCK_DONOTWAIT:0);
+            D3DLOCKED_RECT copy{};if(FAILED(readback.ring[slot]->LockRect(&copy,nullptr,flags)))continue;
+            auto* target=nativeObject<IDirect3DTexture9>(texture);D3DSURFACE_DESC desc{};D3DLOCKED_RECT into{};
+            if(SUCCEEDED(target->GetLevelDesc(level,&desc))&&SUCCEEDED(target->LockRect(level,&into,nullptr,0))){
+                uint32_t rows=desc.Height,bytes=rowBytes(desc.Format,desc.Width);
+                for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(into.pBits)+size_t(row)*into.Pitch,static_cast<const uint8_t*>(copy.pBits)+size_t(row)*copy.Pitch,bytes);
+                target->UnlockRect(level);readback.delivered=true;
+            }
+            readback.ring[slot]->UnlockRect();
+            // This copy and the older ones are used up.
+            for(unsigned older=age;older<=count;++older)readback.written[(readback.next+count-older)%count]=false;
+            break;
+        }
+        return;
+    }
+}
 void dropTextureMirrors(uint32_t address){   // 0: all of them
+    dropReadbacks(address);
     for(auto it=textureMirrors.begin();it!=textureMirrors.end();){
         if(address&&uint32_t(it->first>>32)!=address){++it;continue;}
         freeGuest(it->second.guest);it=textureMirrors.erase(it);
@@ -165,11 +235,26 @@ HRESULT lockMirroredLevel(uint32_t address,uint32_t level,const D3DSURFACE_DESC&
     resourceLocks.emplace(lockKey(address,level),ResourceLock{native.pBits,mirror.guest+offset,mirror.pitch*lockRows,mirror.pitch,lockBytes,lockRows,flags,{},{},true});
     write(output,mirror.pitch);write(output+4,mirror.guest+offset);return D3D_OK;
 }
+// Lock timing by kind of resource (logged every 10 s, the 8 costliest): which
+// locks make the native side wait for DXVK's CS thread or the GPU.
+void recordLockTime(const char* key,std::chrono::steady_clock::time_point started){
+    struct LockStat{uint64_t count=0,nanos=0;};static std::map<std::string,LockStat> stats;
+    auto now=std::chrono::steady_clock::now();auto& stat=stats[key];++stat.count;
+    stat.nanos+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now-started).count());
+    static auto reportedAt=now;if(now-reportedAt>std::chrono::seconds(10)){reportedAt=now;
+        std::vector<std::pair<uint64_t,std::string>> top;for(auto& [k,v]:stats)top.push_back({v.nanos,k});std::sort(top.rbegin(),top.rend());
+        for(size_t i=0;i<top.size()&&i<8;++i)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Locks: %s x%llu %.1f ms",top[i].second.c_str(),static_cast<unsigned long long>(stats[top[i].second].count),top[i].first/1e6);
+        stats.clear();
+    }
+}
 HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
     if(compressionView(address).texture)return lockCompressed(address,level,rect,flags,output);
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
+    if(!readbacks.empty()){auto started=std::chrono::steady_clock::now();resolveReadback(address,level);recordLockTime("readback resolve",started);}
+    auto lockStarted=std::chrono::steady_clock::now();
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
+    {char key[96];std::snprintf(key,sizeof key,"tex %ux%u L%u fmt%u pool%u use%x fl%x%s",desc.Width,desc.Height,level,desc.Format,desc.Pool,desc.Usage,flags,rect?" rect":"");recordLockTime(key,lockStarted);}
     // Movie planes (Bink frame buffers are single-channel textures): which ones are locked, how.
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8)planeLocks.insert(lockKey(address,level));
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8){static unsigned logged=0;if(++logged<=24)
@@ -211,11 +296,14 @@ HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,c
     uint32_t subresource=face*32+level;if(!output||resourceLocks.count(lockKey(address,subresource)))return D3DERR_INVALIDCALL;
     if(compressionView(address).texture)return lockCompressed(address,subresource,rect,flags,output);
     auto texture=nativeObject<IDirect3DCubeTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
+    auto lockStarted=std::chrono::steady_clock::now();
     D3DLOCKED_RECT lock{};status=texture->LockRect(static_cast<D3DCUBEMAP_FACES>(face),level,&lock,rect,flags);if(FAILED(status))return status;
+    {char key[96];std::snprintf(key,sizeof key,"cube %u L%u fmt%u pool%u use%x fl%x",desc.Width,level,desc.Format,desc.Pool,desc.Usage,flags);recordLockTime(key,lockStarted);}
     return lockPixels(address,subresource,desc,lock,rect,flags,output);
 }
 HRESULT lockSurface(uint32_t address,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,0)))return D3DERR_INVALIDCALL;
+    if(!readbacks.empty()){uint32_t texture=0,level=0;if(surfaceLevel(address,texture,level))resolveReadback(texture,level);}
     staleTextureMirrors(address);   // written through the surface: the texture's copy is behind
     if(compressionView(address).texture)return lockCompressed(address,0,rect,flags,output);
     auto surface=nativeObject<IDirect3DSurface9>(address);D3DSURFACE_DESC desc{};HRESULT status=surface->GetDesc(&desc);if(FAILED(status))return status;
@@ -235,7 +323,9 @@ template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t of
     if((desc.Usage&streaming)==streaming&&!entry.mirror){
         entry.mirror=allocateGuest(desc.Size);std::memset(pointer(entry.mirror),0,desc.Size);
     }
+    auto lockStarted=std::chrono::steady_clock::now();
     void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
+    {char key[96];std::snprintf(key,sizeof key,"%s %u pool%u use%x fl%x%s",std::is_same_v<Desc,D3DVERTEXBUFFER_DESC>?"vb":"ib",desc.Size,desc.Pool,desc.Usage,flags,size&&size<desc.Size?" part":"");recordLockTime(key,lockStarted);}
     if(!size)size=desc.Size-offset;
     if(entry.mirror){
         resourceLocks.emplace(lockKey(address,0),ResourceLock{native,entry.mirror+offset,size,size,size,1,flags,{},{},true});

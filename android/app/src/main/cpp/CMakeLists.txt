@@ -135,6 +135,9 @@ target_compile_features(blur_android PRIVATE cxx_std_17)
 target_compile_definitions(blur_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(blur_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
 target_link_options(blur_android PRIVATE "-uANativeActivity_onCreate")
+# Calls between the lifted code and the runtime bind inside the library: no PLT
+# hop (and no interposition check) on the ~10k indirect-call lookups per frame.
+target_link_options(blur_android PRIVATE "-Wl,-Bsymbolic-functions")
 # The lifted game is ~520 MB of code, but a race runs ~14 MB of it, spread over
 # the whole file: on a 4 GB phone the system keeps only ~20 MB of it resident
 # and refaults it ~1000 times a second. Link the functions a simpleperf profile

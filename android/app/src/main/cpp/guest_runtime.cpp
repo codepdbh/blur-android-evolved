@@ -38,6 +38,11 @@
 #include <atomic>
 #include <unistd.h>
 #include <pthread.h>
+#include <dlfcn.h>
+#include <dirent.h>
+#include <csignal>
+#include <sys/syscall.h>
+#include <ucontext.h>
 #include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -158,16 +163,78 @@ uint32_t read32(uint32_t va);
 struct GuestThreadTrace {
     std::atomic<uint32_t> func{0},handle{0},esp{0};std::atomic<const char*> wait{nullptr};
     const recomp_cpu_t* cpu=nullptr;   // alive until forgetThreadTrace
+    pid_t tid=gettid();
+    // Native frames of a stuck thread, filled by its own signal handler.
+    std::atomic<int> frameCount{-1};uintptr_t frames[24]{};
 };
 std::mutex threadTracesMutex;
 std::map<uint32_t,std::shared_ptr<GuestThreadTrace>> threadTraces;
 std::string mutexOwnerText(uint32_t handle);  // guest_threads.inc
 thread_local std::shared_ptr<GuestThreadTrace> threadTrace;
+// A stall report asks each guest thread for its host call chain (SIGURG): the
+// handler walks the frame records from the interrupted context, which is
+// async-signal-safe. Offsets are printed against the library base.
+thread_local GuestThreadTrace* signalTrace=nullptr;
+// Host threads that are not guest threads (DXVK's, the driver's) report into these.
+struct HostFrames {std::atomic<pid_t> tid{0};std::atomic<int> frameCount{-1};uintptr_t frames[24]{};};
+HostFrames hostFrames[48];std::atomic<unsigned> hostFrameSlots{0};
+void recordNativeFrames(int,siginfo_t*,void* context){
+    GuestThreadTrace* trace=signalTrace;
+    HostFrames* other=nullptr;
+    if(!trace){unsigned slot=hostFrameSlots.fetch_add(1);if(slot>=48)return;other=&hostFrames[slot];other->tid=gettid();}
+    uintptr_t* framesOut=trace?trace->frames:other->frames;
+    auto& countOut=trace?trace->frameCount:other->frameCount;
+    const auto* uc=static_cast<const ucontext_t*>(context);
+    int n=0;framesOut[n++]=uc->uc_mcontext.pc;framesOut[n++]=uc->uc_mcontext.regs[30];
+    uintptr_t fp=uc->uc_mcontext.regs[29],sp=uc->uc_mcontext.sp;
+    while(n<24&&fp>=sp&&fp-sp<(8u<<20)&&!(fp&15)){
+        const uintptr_t* record=reinterpret_cast<const uintptr_t*>(fp);
+        uintptr_t next=record[0],lr=record[1];if(!lr)break;
+        framesOut[n++]=lr;if(next<=fp)break;fp=next;
+    }
+    countOut.store(n,std::memory_order_release);
+}
+std::string nativeFrameText(const uintptr_t* frames,int n);
+std::string nativeFrameText(const GuestThreadTrace& trace){return nativeFrameText(trace.frames,trace.frameCount.load(std::memory_order_acquire));}
+std::string nativeFrameText(const uintptr_t* frames,int n){
+    std::string text;
+    for(int i=0;i<n;++i){
+        Dl_info info{};char item[96];
+        if(dladdr(reinterpret_cast<void*>(frames[i]),&info)&&info.dli_fname){
+            const char* file=std::strrchr(info.dli_fname,'/');file=file?file+1:info.dli_fname;
+            std::snprintf(item,sizeof item," %s+%zx",file,size_t(frames[i]-uintptr_t(info.dli_fbase)));
+        }else std::snprintf(item,sizeof item," %zx",size_t(frames[i]));
+        text+=item;
+    }
+    return text;
+}
+void requestNativeFrames(){
+    static std::once_flag installed;
+    std::call_once(installed,[]{struct sigaction action{};action.sa_sigaction=recordNativeFrames;action.sa_flags=SA_SIGINFO|SA_RESTART;sigemptyset(&action.sa_mask);sigaction(SIGURG,&action,nullptr);});
+    hostFrameSlots=0;for(auto& slot:hostFrames){slot.tid=0;slot.frameCount=-1;}
+    std::set<pid_t> guest;for(auto& [id,trace]:threadTraces){trace->frameCount=-1;guest.insert(trace->tid);syscall(SYS_tgkill,getpid(),trace->tid,SIGURG);}
+    if(DIR* tasks=opendir("/proc/self/task")){
+        while(dirent* entry=readdir(tasks)){pid_t tid=atoi(entry->d_name);if(tid>0&&!guest.count(tid)&&tid!=gettid())syscall(SYS_tgkill,getpid(),tid,SIGURG);}
+        closedir(tasks);
+    }
+}
+// Non-guest host threads whose call chain passes through the game library.
+void logHostThreadFrames(){
+    unsigned count=std::min(hostFrameSlots.load(),48u);
+    for(unsigned i=0;i<count;++i){
+        int n=hostFrames[i].frameCount.load(std::memory_order_acquire);if(n<=0)continue;
+        std::string text=nativeFrameText(hostFrames[i].frames,n);
+        if(text.find("libblur_android")==std::string::npos&&text.find("vulkan")==std::string::npos&&text.find("gsl")==std::string::npos&&text.find("libc.so")==std::string::npos)continue;
+        char name[32]="?";char path[64];std::snprintf(path,sizeof path,"/proc/self/task/%d/comm",int(hostFrames[i].tid.load()));
+        if(FILE* f=std::fopen(path,"r")){if(std::fgets(name,sizeof name,f))name[strcspn(name,"\n")]=0;std::fclose(f);}
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  host thread %d %s:%s",int(hostFrames[i].tid.load()),name,text.c_str());
+    }
+}
 GuestThreadTrace& currentTrace(){
-    if(!threadTrace){threadTrace=std::make_shared<GuestThreadTrace>();threadTrace->cpu=recomp_cpu;std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces[guestThreadId]=threadTrace;}
+    if(!threadTrace){threadTrace=std::make_shared<GuestThreadTrace>();threadTrace->cpu=recomp_cpu;signalTrace=threadTrace.get();std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces[guestThreadId]=threadTrace;}
     return *threadTrace;
 }
-void forgetThreadTrace(){std::lock_guard<std::mutex> lock(threadTracesMutex);threadTraces.erase(guestThreadId);threadTrace.reset();}
+void forgetThreadTrace(){std::lock_guard<std::mutex> lock(threadTracesMutex);signalTrace=nullptr;threadTraces.erase(guestThreadId);threadTrace.reset();}
 struct WaitScope {
     WaitScope(const char* what,uint32_t handle){auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;trace.handle=handle;trace.wait=what;}
     ~WaitScope(){currentTrace().wait=nullptr;}
@@ -203,6 +270,8 @@ void startStallWatch(){
                     NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u runs:%s",id,text.c_str());
                 }
             }
+            {std::lock_guard<std::mutex> lock(threadTracesMutex);requestNativeFrames();}
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             std::lock_guard<std::mutex> lock(threadTracesMutex);
             for(auto& [id,trace]:threadTraces){
                 const char* wait=trace->wait.load();uint32_t handle=trace->handle.load();
@@ -219,7 +288,9 @@ void startStallWatch(){
                 }
                 NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","  thread %u at %08x %s %08x%s; stack:%s",id,wait?trace->func.load():__atomic_load_n(&trace->cpu->m_func,__ATOMIC_RELAXED),
                     wait?wait:"running",wait?handle:0u,detail.c_str(),callers.c_str());
+                NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","    host:%s",nativeFrameText(*trace).c_str());
             }
+            logHostThreadFrames();
         }
     }).detach();});
 }
@@ -838,7 +909,27 @@ void networkConnectionActiveBinding(){
     ret(1,0);
 }
 void setGuestOnlineLogin(bool show){showOnlineLogin=show;}
+// Indirect calls repeat a few hundred targets: a direct-mapped cache answers them
+// before the override checks and the hash probe. Each entry packs the guest VA
+// with the function's offset from an anchor in this library, so a reader sees a
+// whole pair or a mismatch, without a lock. Only fixed answers are cached (the
+// overrides below and lifted functions), not the SecuROM VM's run-time stubs.
+std::atomic<uint64_t> indirectCache[8192];
+inline uint32_t indirectSlot(uint32_t va){return ((va>>2)^(va>>15))&8191u;}
+recomp_func_t lookupManualUncached(uint32_t va,bool& cacheable);
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
+    const uintptr_t anchor=reinterpret_cast<uintptr_t>(&recomp_lookup_manual);
+    uint64_t entry=indirectCache[indirectSlot(va)].load(std::memory_order_relaxed);
+    if(uint32_t(entry>>32)==va&&va)return reinterpret_cast<recomp_func_t>(anchor+uintptr_t(intptr_t(int32_t(uint32_t(entry)))));
+    bool cacheable=false;recomp_func_t fn=lookupManualUncached(va,cacheable);
+    if(fn&&cacheable){
+        intptr_t offset=intptr_t(reinterpret_cast<uintptr_t>(fn))-intptr_t(anchor);
+        if(offset==intptr_t(int32_t(offset)))indirectCache[indirectSlot(va)].store((uint64_t(va)<<32)|uint32_t(int32_t(offset)),std::memory_order_relaxed);
+    }
+    return fn;
+}
+recomp_func_t lookupManualUncached(uint32_t va,bool& cacheable) {
+    cacheable=!(crtSortTestActive||timerTestActive);
     if(va==0x00C17180u)return networkConnectionActiveBinding;
     if(nfs_override_fn fn=blur_widescreen_lookup(va))return fn;
     if(va-0x7c000000u<0x04000000u)return nullptr;   // native entries: recomp_lookup_import
@@ -851,8 +942,28 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     // ever matches its cpuid stubs in heap/data, which are never lifted (and
     // a lifted copy of one would run the same cpuid; and; ret).
     if(recomp_func_t lifted=recomp_lookup(va))return lifted;
+    cacheable=false;
     return nfs_override_lookup(va);
 }
+#ifdef __ANDROID__
+// symbol_order.txt links the functions a race runs (~12 MB of the ~520 MB of
+// lifted code) between these two markers. On a 4 GB phone the page cache kept
+// only part of them and refaulted the rest from the APK thousands of times a
+// second, which froze races; mlock keeps them resident. Apps may lock 64 MB.
+extern "C" __attribute__((used,noinline)) void blur_hot_text_begin(){__asm__ volatile("");}
+extern "C" __attribute__((used,noinline)) void blur_hot_text_end(){__asm__ volatile("");}
+void pinHotCode(){
+    const uintptr_t page=uintptr_t(sysconf(_SC_PAGESIZE));
+    uintptr_t begin=reinterpret_cast<uintptr_t>(&blur_hot_text_begin),end=reinterpret_cast<uintptr_t>(&blur_hot_text_end);
+    if(end<=begin||end-begin>(48u<<20)){NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Hot code not grouped (%p..%p): not locked",reinterpret_cast<void*>(begin),reinterpret_cast<void*>(end));return;}
+    // Functions met for the first time in a race sit right after the profiled ones.
+    begin&=~(page-1);end=(end+(4u<<20)+page-1)&~(page-1);
+    auto started=std::chrono::steady_clock::now();
+    int result=mlock(reinterpret_cast<void*>(begin),end-begin);
+    NFS_RUNTIME_LOG(result?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"BLUR","Hot code locked in memory: %.1f MB %s (%lld ms)",double(end-begin)/1048576.0,result?strerror(errno):"ok",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count()));
+}
+#endif
 namespace {
 // What lifted code calls for an import: the HLE body under the machine lock.
 void enterNative(){
@@ -879,6 +990,17 @@ void publishImport(uint32_t index){
     recomp_func_t function=imports[index].function;
     importEntries[index].store(parallelImports().count(function)?function:enterNative,std::memory_order_release);
 }
+}
+// DXVK (android/dxvk/0004) after a failed submission or fence: the GPU lost the
+// device (an Adreno 610 does this now and then in a race). Nothing draws again
+// in this process, so the guest stops and the launcher reports it, rather than
+// a picture frozen for good.
+extern "C" void dxvkAndroidDeviceLost(int status){
+    static std::once_flag reported;
+    std::call_once(reported,[status]{
+        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","Vulkan device lost (VkResult %d): stopping the game",status);
+        setGuestThreadFault("La GPU del telefono perdio el dispositivo grafico (VK_ERROR_DEVICE_LOST)");
+    });
 }
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     checkGuestProgress();
@@ -914,7 +1036,7 @@ extern "C" void recomp_dump_trace(const char*) {}
 // resolution menu is not mapped yet, so the game keeps its own modes and DXVK scales.)
 
 std::string connectGuestRuntime(const char* executable) {
-    stayOnPerformanceCores(true);  // the guest main thread
+    stayOnPerformanceCores(true);prctl(PR_SET_NAME,"blur-main");  // the guest main thread
     std::unique_lock<MachineMutex> guard(machine);machineLease=&guard;
     if (memory) return "Runtime guest ya inicializado";
     GuestCpuScope cpu(1);currentTrace();imports.reserve(8192);
@@ -932,6 +1054,9 @@ std::string connectGuestRuntime(const char* executable) {
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest memory base %p (host address = base + guest VA)",memory->base());
+#ifdef __ANDROID__
+        pinHotCode();
+#endif
         testGuestHeaps(*memory);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
         heaps=std::make_unique<GuestHeaps>(*memory);
