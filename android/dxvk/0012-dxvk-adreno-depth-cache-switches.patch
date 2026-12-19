@@ -1,0 +1,90 @@
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -112,7 +112,26 @@
+           VkClearDepthStencilValue value;
+           value.depth   = 0.0f;
+           value.stencil = 0;
+-          
++
++          // As a render pass clear: a transfer clear leaves the Adreno LRZ
++          // buffer of the new image as the memory was.
++          static const bool asPass = env::getEnvVar("DXVK_ANDROID_DEPTH_PASS_CLEAR") == "1";
++          if (asPass && image->info().mipLevels == 1 && image->info().numLayers == 1) {
++            DxvkImageViewCreateInfo view;
++            view.type      = VK_IMAGE_VIEW_TYPE_2D;
++            view.format    = image->info().format;
++            view.usage     = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++            view.aspect    = subresources.aspectMask;
++            view.minLevel  = 0;
++            view.numLevels = 1;
++            view.minLayer  = 0;
++            view.numLayers = 1;
++            VkClearValue clear;
++            clear.depthStencil = value;
++            m_context->initImage(image, subresources, VK_IMAGE_LAYOUT_UNDEFINED);
++            m_context->clearRenderTarget(m_device->createImageView(image, view), subresources.aspectMask, clear);
++            m_context->executePendingClears();   // not deferred into a later command list
++          } else
+           m_context->clearDepthStencilImage(
+             image, value, subresources);
+         }
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -34,17 +34,19 @@
+     // three in three seconds a lost device. With it: 14 sessions, no hang,
+     // same frame rate. The hazard it covers is not identified.
+     // DXVK_ANDROID_RP_BARRIER=0/1 forces it off/on on any GPU.
+-    bool renderPassBarrier(const DxvkDevice* device) {
+-      static const bool enabled = [device] {
++    // 2: the wait also names the attachment accesses, so that the driver flushes
++    // its colour and depth caches (and the LRZ buffer) and not only waits.
++    int renderPassBarrier(const DxvkDevice* device) {
++      static const int enabled = [device] {
+         std::string value = env::getEnvVar("DXVK_ANDROID_RP_BARRIER");
+-        if (value == "0" || value == "1")
+-          return value == "1";
+-        return device->adapter()->deviceProperties().vendorID == 0x5143;
++        if (value == "0" || value == "1" || value == "2")
++          return value[0] - '0';
++        return device->adapter()->deviceProperties().vendorID == 0x5143 ? 1 : 0;
+       }();
+       static bool logged = false;
+       if (!logged) {
+         logged = true;
+-        Logger::warn(str::format("DXVK: render pass barrier ", enabled ? "on" : "off"));
++        Logger::warn(str::format("DXVK: render pass barrier ", enabled));
+       }
+       return enabled;
+     }
+@@ -4147,10 +4149,15 @@
+   void DxvkContext::renderPassUnbindFramebuffer() {
+     m_cmd->cmdEndRenderPass();
+ 
+-    if (renderPassBarrier(m_device.ptr()) && g_markerOpen == nullptr) {
++    if (int mode = renderPassBarrier(m_device.ptr())) {
++      VkMemoryBarrier memory = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++      memory.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++      memory.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
++                           | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
++                           | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+       m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer,
+         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+-        0, 0, nullptr, 0, nullptr, 0, nullptr);
++        0, mode == 2 ? 1 : 0, &memory, 0, nullptr, 0, nullptr);
+     }
+ 
+     if (unlikely(g_markerOpen != nullptr)) {
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -286,6 +286,11 @@
+             VkImageAspectFlags    clearAspects,
+             VkClearValue          clearValue);
+     
++    /**
++     * \brief Ends the render pass and executes deferred clears now
++     */
++    void executePendingClears() { this->spillRenderPass(false); }
++
+     /**
+      * \brief Clears an image view
+      * 

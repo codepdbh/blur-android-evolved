@@ -39,7 +39,17 @@ What was found on the way:
 * Sleeping in the job queue's wait instead of polling made the waits longer
   (2.7 against 1.9 ms a frame): not used.
 
-Open: the GPU still hangs now and then in the intro (kgsl recovers).
+Open:
+
+* The GPU still hangs: 2 of 20 cold starts on the Redmi Note 8 lost the device
+  ~2 s into the intro, which closes the game; once at the start of a race. The
+  status kgsl logs (00E305E5) has the rasterizer, LRZ and depth/colour blocks
+  busy and the shader cores idle. Two candidate fixes are off by default and
+  being compared: the flags `rp_access` and `depth_pass_clear` (DXVK 0012).
+* In some races the loose plants on the track are drawn bright orange. Their
+  colour comes from a light probe the game sets per plant (`g_SHNode`, vertex
+  constants c37-c39). Not captured yet; the flag `draw_dump` records a frame's
+  draws for that. In the good races dumped, the state filter matched the device.
 
 ## Environment
 

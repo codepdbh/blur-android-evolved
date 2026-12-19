@@ -156,6 +156,7 @@ D3DPRESENT_PARAMETERS presentation(uint32_t address){
 }
 #include "d3d9_locks.inc"
 #include "driver_syscalls.inc"
+#include "d3d9_draw_dump.inc"
 bool compressedFormat(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
 D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD usage,D3DRESOURCETYPE type){
     if(!compressedFormat(format)||(usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return format;
@@ -268,12 +269,14 @@ std::vector<D3DDISPLAYMODE> adapterModes(IDirect3D9* d3d,UINT adapter,D3DFORMAT 
 bool deviceResetPending=false;
 uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argumentCount);
 bool d3d9StateUnchanged(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    static const bool off=guestTestFlag("no_state_filter");if(off)return false;
     if(stateFilter::owner.load(std::memory_order_relaxed)!=thread||(token>>12)!=0x7e002u||args[0]!=hotDeviceAddress)return false;
     if(!stateFilter::redundant((token&4095u)/16,args,*argumentCount))return false;
     ++stateFilter::skipped;return true;
 }
 uint64_t d3d9TakeSkippedCalls(){auto count=stateFilter::skipped;stateFilter::skipped=0;return count;}
 uint32_t dispatchGuestD3D9(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    drawDump::before((token-methodBase)/4096,(token&4095u)/16,args);
     const uint32_t result=dispatchD3D9Method(token,args,argumentCount);
     stateFilter::note(thread,(token-methodBase)/4096,(token&4095u)/16,args,result);return result;
 }
@@ -367,6 +370,8 @@ uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argume
             // surface callbacks reach the swap chain from the UI thread. MULTITHREADED makes
             // DXVK lock every entry point itself as well (an uncontended mutex per call).
             if(testFlag("gpu_markers"))setenv("DXVK_ANDROID_MARKERS","1",1);
+            if(testFlag("rp_access"))setenv("DXVK_ANDROID_RP_BARRIER","2",1);
+            if(testFlag("depth_pass_clear"))setenv("DXVK_ANDROID_DEPTH_PASS_CLEAR","1",1);
             if(testFlag("no_rp_barrier"))setenv("DXVK_ANDROID_RP_BARRIER","0",1);   // A/B of the Adreno render pass wait   // DXVK breadcrumbs: which render pass hung the GPU
             HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4]|D3DCREATE_MULTITHREADED,&parameters,&device);
             if(testFlag("driver_syscalls"))driverCalls::install();
