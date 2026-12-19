@@ -31,6 +31,7 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_32  # noqa: E402
 from pe_analyze import build_iat_map   # noqa: E402
 from blur_pe import analyze_pe, limit_scans_to_text   # noqa: E402
 import disasm32                                     # noqa: E402
+import local_x87                                    # noqa: E402
 import local_xmm                                    # noqa: E402
 from disasm32 import Disassembler, Function, BasicBlock, Instruction  # noqa: E402
 
@@ -254,7 +255,8 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", extra_
             fh.write(f"/* AUTO-GENERATED from {module} by run_lift.py (pcrecomp lift32). DO NOT EDIT, DO NOT COMMIT. */\n")
             fh.write(f'#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n#include "blur_guest.h"\n#include "{prefix}recomp_funcs.h"\n#include <math.h>\n#include <string.h>\n\n')
             # SSE registers in locals of each function (RECOMP_LOCAL_REGS builds).
-            body = local_xmm.rewrite("\n\n".join(chunk))
+            # The x87 stack in locals within each straight-line run.
+            body = local_x87.rewrite(local_xmm.rewrite("\n\n".join(chunk)))
             fh.write(body)
             lines_total += body.count("\n")
         idx += 1

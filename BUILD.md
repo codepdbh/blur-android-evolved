@@ -51,6 +51,24 @@ python -u scripts/run_lift.py catalog work/modules/binkw32.analysis.dll work/mod
 python -u scripts/run_lift.py lift work/modules/binkw32.analysis.dll work/modules/bink_catalog.json recomp/gen_bink --prefix bink_
 ```
 
+Then the two whole-program passes for the Android build, over all the modules
+at once (about 7 minutes). Each rewrites the generated files in place and runs
+once per lift; `addressing.py` goes last:
+
+```bash
+GEN="recomp/gen recomp/gen_bink recomp/gen_crt recomp/gen_d3dc recomp/gen_d3dx"
+CONST=$(for f in android/app/src/main/cpp/*.{cpp,inc} runtime/common/*.c recomp/config/{hooks,overrides}.txt; do echo --const $f; done)
+python work/pcrecomp/tools/lift/state_flow.py --image blur/Blur.exe --image work/blur.analysis.exe $CONST $GEN
+python work/pcrecomp/tools/lift/addressing.py $GEN
+```
+
+To check them against the unmodified lift (kept in another directory) on a
+connected ARM64 phone, with the game's own code:
+
+```bash
+python scripts/difftest_lift.py <dir before> recomp/gen <work dir> <ndk> <adb> 9000
+```
+
 ## 3. Windows validation host
 
 ```powershell

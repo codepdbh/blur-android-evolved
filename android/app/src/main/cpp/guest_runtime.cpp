@@ -78,7 +78,7 @@ struct State {
     uint32_t eax{}, ecx{}, edx{}, esp{}, ebx{}, esi{}, edi{}, ebp{}, fs{}, gs{}, cur{};
     uint32_t flags[4]{}, mxcsr{0x1f80};
     uint16_t segments[6]{}, cw{0x027f};
-    double st[8]{}; int top{};
+    double st[8]{}; int top{RECOMP_X87_SLOTS/2};   // top: the window index, which is also TOP mod 8
     uint64_t mm[8]{}; V128 xmm[8]{};
     void save() {
         eax=g_eax; ecx=g_ecx; edx=g_edx; esp=g_esp; ebx=g_ebx; esi=g_esi; edi=g_edi; ebp=g_ebp;
@@ -86,7 +86,7 @@ struct State {
         flags[0]=g_flag_k; flags[1]=g_flag_a; flags[2]=g_flag_b; flags[3]=g_flag_cf;
         segments[0]=g_seg_cs; segments[1]=g_seg_ds; segments[2]=g_seg_es;
         segments[3]=g_seg_fs; segments[4]=g_seg_gs; segments[5]=g_seg_ss;
-        std::memcpy(st,g_st,sizeof st); top=g_fp_top; cw=g_fpu_cw;
+        std::memcpy(st,g_st,sizeof st); top=g_fp_sp; cw=g_fpu_cw;
         std::memcpy(mm,g_mm,sizeof mm); std::memcpy(xmm,g_xmm,sizeof xmm);
     }
     void load() const {
@@ -95,7 +95,7 @@ struct State {
         g_flag_k=flags[0]; g_flag_a=flags[1]; g_flag_b=flags[2]; g_flag_cf=flags[3];
         g_seg_cs=segments[0]; g_seg_ds=segments[1]; g_seg_es=segments[2];
         g_seg_fs=segments[3]; g_seg_gs=segments[4]; g_seg_ss=segments[5];
-        std::memcpy(g_st,st,sizeof st); g_fp_top=top; g_fpu_cw=cw;
+        g_fp_sp=top; std::memcpy(g_st,st,sizeof st); g_fpu_cw=cw;
         std::memcpy(g_mm,mm,sizeof mm); std::memcpy(g_xmm,xmm,sizeof xmm);
     }
 };
@@ -1171,8 +1171,11 @@ void setGuestPadConnected(bool connected){
 }
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
 void setGuestDisplaySize(unsigned width,unsigned height){displayWidth=width;displayHeight=height;}
+bool guestTestFlag(const char* name);
 void setGuestResolution(unsigned width,unsigned height){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;
+    // Test switches: is a scene limited by the GPU? Same picture, fewer pixels.
+    for(unsigned lines:{270u,360u,540u})if(guestTestFlag(("res_"+std::to_string(lines)).c_str())&&height){width=(width*lines/height)&~1u;height=lines;break;}
     if(width<320||height<240||width>8192||height>8192){renderWidth=renderHeight=0;return;}
     renderWidth=width;renderHeight=height;
     nfs_widescreen_set_resolution(width,height);

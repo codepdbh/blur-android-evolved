@@ -1,0 +1,1315 @@
+From e3a74fefcd07e9d3324b5eac2e9fc8671370344d Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:58:03 -0400
+Subject: [PATCH] lift: x87 stack in locals, flags only where they are read,
+ displacements after the base
+
+local_x87.py follows the x87 stack of each straight-line run in locals and
+writes back what is left with one index update. state_flow.py solves flag and
+volatile register liveness over the whole program and narrows what direct calls
+and returns store. addressing.py adds small displacements after the guest base
+and keeps esp in a 64-bit local. The function's own VA is a constant at calls
+and loop yields are counted per activation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_simd.h  |  22 ++
+ runtime/recomp32/recomp_types.h | 109 +++++++-
+ tools/lift/addressing.py        | 183 ++++++++++++
+ tools/lift/local_x87.py         | 348 +++++++++++++++++++++++
+ tools/lift/state_flow.py        | 475 ++++++++++++++++++++++++++++++++
+ 5 files changed, 1126 insertions(+), 11 deletions(-)
+ create mode 100644 tools/lift/addressing.py
+ create mode 100644 tools/lift/local_x87.py
+ create mode 100644 tools/lift/state_flow.py
+
+diff --git a/runtime/recomp32/recomp_simd.h b/runtime/recomp32/recomp_simd.h
+index 5902954..fdda6ff 100644
+--- a/runtime/recomp32/recomp_simd.h
++++ b/runtime/recomp32/recomp_simd.h
+@@ -57,6 +57,28 @@ static inline uint64_t rdm64(uint32_t va) { uint64_t v; memcpy(&v, (const void *
+ static inline void     wrm64(uint32_t va, uint64_t v) { memcpy((void *)ADDR(va), &v, 8); }
+ static inline uint32_t rdm32(uint32_t va) { uint32_t v; memcpy(&v, (const void *)ADDR(va), 4); return v; }
+ static inline void     wrm32(uint32_t va, uint32_t v) { memcpy((void *)ADDR(va), &v, 4); }
++/* With a displacement added after the base, and esp-relative (addressing.py). */
++#define RECOMP_RD(name, T) static inline T name(uintptr_t a) { T v; memcpy(&v, (const void *)a, sizeof v); return v; }
++#define RECOMP_WR(name, T) static inline void name(uintptr_t a, T v) { memcpy((void *)a, &v, sizeof v); }
++RECOMP_RD(recomp_rd32, uint32_t) RECOMP_RD(recomp_rd64, uint64_t) RECOMP_RD(recomp_rdf32, float)
++RECOMP_RD(recomp_rdf64, double) RECOMP_RD(recomp_rd128, V128)
++RECOMP_WR(recomp_wr32, uint32_t) RECOMP_WR(recomp_wr64, uint64_t) RECOMP_WR(recomp_wr128, V128)
++#define rdm32O(va, off) recomp_rd32(ADDRO(va, off))
++#define rdm64O(va, off) recomp_rd64(ADDRO(va, off))
++#define rdmf32O(va, off) recomp_rdf32(ADDRO(va, off))
++#define rdmf64O(va, off) recomp_rdf64(ADDRO(va, off))
++#define rdv128O(va, off) recomp_rd128(ADDRO(va, off))
++#define wrm32O(va, off, v) recomp_wr32(ADDRO(va, off), v)
++#define wrm64O(va, off, v) recomp_wr64(ADDRO(va, off), v)
++#define wrv128O(va, off, v) recomp_wr128(ADDRO(va, off), v)
++#define rdm32S(off) recomp_rd32(ADDRS(off))
++#define rdm64S(off) recomp_rd64(ADDRS(off))
++#define rdmf32S(off) recomp_rdf32(ADDRS(off))
++#define rdmf64S(off) recomp_rdf64(ADDRS(off))
++#define rdv128S(off) recomp_rd128(ADDRS(off))
++#define wrm32S(off, v) recomp_wr32(ADDRS(off), v)
++#define wrm64S(off, v) recomp_wr64(ADDRS(off), v)
++#define wrv128S(off, v) recomp_wr128(ADDRS(off), v)
+ static inline float    rdmf32(uint32_t va) { float v; memcpy(&v, (const void *)ADDR(va), 4); return v; }
+ static inline double   rdmf64(uint32_t va) { double v; memcpy(&v, (const void *)ADDR(va), 8); return v; }
+ 
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 085a55d..33bb4f1 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -231,7 +231,12 @@ extern const uint32_t recomp_dispatch_count;
+ #define esi l_esi
+ #define edi l_edi
+ #define ebp l_ebp
+-#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
++#ifdef RECOMP_MEM_BASE
++#define RECOMP_ESP_T uint64_t
++#else
++#define RECOMP_ESP_T uint32_t
++#endif
++#define RECOMP_REGS_LOCALS uint32_t _loops = 0; RECOMP_ESP_T l_esp = g_esp; uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
+ #define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp, RECOMP_XMM_OUT())
+ #define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp, RECOMP_XMM_IN())
+ /* SSE registers the same way, for the functions that use them. A body
+@@ -270,7 +275,13 @@ extern const uint32_t recomp_dispatch_count;
+ #ifdef RECOMP_GENERATED_CODE
+ /* x87 FPU stack is global; _fpu_cmp stays per-function (set+used within one fn) */
+ #define _st g_st
++#ifdef RECOMP_X87_WINDOW
++/* fnstsw reads TOP as -_fp_top mod 8: the window index itself serves, and no
++ * push or pop has to keep a second counter. */
++#define _fp_top (-g_fp_sp)
++#else
+ #define _fp_top g_fp_top
++#endif
+ #define _fpu_cw g_fpu_cw
+ /* MMX file is global too. The lifter emits _mm[n] (see lift32.MMX_REGS), so the
+  * alias has to exist alongside the others or every MMX body fails to compile. */
+@@ -360,6 +371,27 @@ typedef double   recomp_f64_una;
+ #define MEM16(addr)  (*(RECOMP_MEM_QUAL recomp_u16_una *)ADDR(addr))
+ #define MEM32(addr)  (*(RECOMP_MEM_QUAL recomp_u32_una *)ADDR(addr))
+ #define MEM64(addr)  (*(RECOMP_MEM_QUAL recomp_u64_una *)ADDR(addr))
++/* The forms tools/lift/addressing.py writes: O takes a small displacement that
++ * goes on after the base, S is relative to esp. */
++#define ADDRO(va, off)  (ADDR(va) + (intptr_t)(off))
++#define MEM8O(va, off)  (*(RECOMP_MEM_QUAL uint8_t        *)ADDRO(va, off))
++#define MEM16O(va, off) (*(RECOMP_MEM_QUAL recomp_u16_una *)ADDRO(va, off))
++#define MEM32O(va, off) (*(RECOMP_MEM_QUAL recomp_u32_una *)ADDRO(va, off))
++#define MEM64O(va, off) (*(RECOMP_MEM_QUAL recomp_u64_una *)ADDRO(va, off))
++#if defined(RECOMP_LOCAL_REGS) && defined(RECOMP_MEM_BASE)
++/* esp is a 64-bit local that never wraps: no truncation between its steps. */
++#define RECOMP_ESP64
++#define ADDRS(off)   ((uintptr_t)RECOMP_MEM_BASE + l_esp + (intptr_t)(off))
++#define ADDR_SP(sp)  ((uintptr_t)RECOMP_MEM_BASE + (sp))
++#else
++#define ADDRS(off)   ADDRO(esp, off)
++#define ADDR_SP(sp)  ADDR(sp)
++#endif
++#define MEM8S(off)   (*(RECOMP_MEM_QUAL uint8_t        *)ADDRS(off))
++#define MEM16S(off)  (*(RECOMP_MEM_QUAL recomp_u16_una *)ADDRS(off))
++#define MEM32S(off)  (*(RECOMP_MEM_QUAL recomp_u32_una *)ADDRS(off))
++#define MEM64S(off)  (*(RECOMP_MEM_QUAL recomp_u64_una *)ADDRS(off))
++#define esp32 ((uint32_t)esp)
+ #define MEMF(addr)   (*(RECOMP_MEM_QUAL recomp_f32_una *)ADDR(addr))
+ #define MEMD(addr)   (*(RECOMP_MEM_QUAL recomp_f64_una *)ADDR(addr))
+ 
+@@ -475,11 +507,11 @@ static inline void recomp_rep_movs(void* dst, const void* src, uint32_t bytes, u
+ #define PUSH32(sp, val) do { \
+     uint32_t _pv = (uint32_t)(val); \
+     (sp) -= 4; \
+-    MEM32(sp) = _pv; \
++    *(RECOMP_MEM_QUAL recomp_u32_una *)ADDR_SP(sp) = _pv; \
+ } while(0)
+ 
+ #define POP32_VAL(sp) ({ \
+-    uint32_t _v = MEM32(sp); \
++    uint32_t _v = *(RECOMP_MEM_QUAL recomp_u32_una *)ADDR_SP(sp); \
+     (sp) += 4; \
+     _v; \
+ })
+@@ -522,7 +554,11 @@ static inline uint16_t _pop16(uint32_t *sp) {
+     *sp += 2;
+     return v;
+ }
++#ifdef RECOMP_ESP64
++#define POP16_VAL(sp) ({ uint16_t _v = *(RECOMP_MEM_QUAL recomp_u16_una *)ADDR_SP(sp); (sp) += 2; _v; })
++#else
+ #define POP16_VAL(sp) _pop16(&(sp))
++#endif
+ 
+ #define PUSHAD() do { \
+     uint32_t _tmp_esp = esp; \
+@@ -1127,30 +1163,33 @@ static inline uint64_t mmx_pcmpgtw(uint64_t a, uint64_t b) {
+  * live registers back to the middle (rare: balanced code stays put). Slots
+  * past ST(7) keep stale values instead of the shift's zeros; x87 code cannot
+  * observe them without a stack fault. */
+-static inline void fp_window_recentre(void) {
+-    int to = RECOMP_X87_SLOTS / 2 - 4;
++static __attribute__((noinline, cold, unused)) void fp_window_recentre(void) {
++    int to = RECOMP_X87_SLOTS / 2 + (g_fp_sp & 7);   /* TOP (index mod 8) stays */
+     memmove(&g_st_win[to], &g_st_win[g_fp_sp], 8 * sizeof(double));
+     memmove(&g_st_i64_win[to], &g_st_i64_win[g_fp_sp], 8 * sizeof(int64_t));
+     g_fp_sp = to;
+ }
+ 
+ static inline void fp_push_impl(double* st, int* top, double val) {
+-    (void)st;
++    (void)st; (void)top;
+     if (g_fp_sp <= 8) fp_window_recentre();
+     --g_fp_sp;
+     g_st_win[g_fp_sp] = val;
+     g_st_i64_win[g_fp_sp] = 0;
+-    (*top)++;
+ }
+ 
+ static inline double fp_pop_impl(double* st, int* top) {
+-    (void)st;
++    (void)st; (void)top;
+     double val = g_st_win[g_fp_sp];
+     ++g_fp_sp;
+     if (g_fp_sp > RECOMP_X87_SLOTS - 9) fp_window_recentre();
+-    (*top)--;
+     return val;
+ }
++/* The end of a run whose stack tools/lift/local_x87.py kept in locals: what is
++ * left was stored relative to the old index, which moves once. The margins let
++ * the next run push or read eight slots without looking. */
++#define RECOMP_X87_COMMIT(pushed) do { int _sp = g_fp_sp - (pushed); g_fp_sp = _sp; \
++    if (__builtin_expect((unsigned)(_sp - 8) > RECOMP_X87_SLOTS - 17, 0)) fp_window_recentre(); } while (0)
+ #else
+ #ifdef RECOMP_THREADED
+ extern RECOMP_TLS int64_t g_st_i64[8];   /* defined by the runtime */
+@@ -1176,8 +1215,13 @@ static inline double fp_pop_impl(double* st, int* top) {
+ }
+ #endif
+ 
++#ifdef RECOMP_X87_WINDOW
++#define fp_push(val) fp_push_impl(0, 0, (val))
++#define fp_pop()     fp_pop_impl(0, 0)
++#else
+ #define fp_push(val) fp_push_impl(_st, &_fp_top, (val))
+ #define fp_pop()     fp_pop_impl(_st, &_fp_top)
++#endif
+ 
+ /* fild qword: push with the exact value shadowed. */
+ #define fp_push_i64(v) do { int64_t _pv = (int64_t)(v); \
+@@ -1356,7 +1400,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ 
+ /* Direct call to a known recompiled function */
+ #define RECOMP_CALL(func) do { \
+-    uint32_t _caller = g_cur_func; \
++    uint32_t _caller = RECOMP_SELF; \
+     PUSH32(esp, RECOMP_RETADDR); /* dummy return address */ \
+     RECOMP_FLAGS_OUT(); \
+     RECOMP_REGS_OUT(); \
+@@ -1365,6 +1409,32 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
+ } while(0)
+ 
++/* The same two transfers when tools/lift/state_flow.py proved what they carry.
++ * `live` bits 0-3: lazy flags, 12-14: eax, ecx, edx; the rest always goes. */
++#ifdef RECOMP_LOCAL_REGS
++#define RECOMP_STATE_OUT(live) do { \
++    if ((live) & 1) g_flag_k = _flag_k; \
++    if ((live) & 2) g_flag_a = _flag_a; \
++    if ((live) & 4) g_flag_b = _flag_b; \
++    if ((live) & 8) g_flag_cf = _cf; \
++    if ((live) & 0x1000) g_eax = l_eax; \
++    if ((live) & 0x2000) g_ecx = l_ecx; \
++    if ((live) & 0x4000) g_edx = l_edx; \
++    g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp, RECOMP_XMM_OUT(); \
++} while (0)
++#else
++#define RECOMP_STATE_OUT(live) RECOMP_FLAGS_OUT()
++#endif
++#define RECOMP_CALLM(func, live) do { \
++    uint32_t _caller = RECOMP_SELF; \
++    PUSH32(esp, RECOMP_RETADDR); \
++    RECOMP_STATE_OUT(live); \
++    func(); \
++    RECOMP_REGS_IN(); \
++    g_cur_func = _caller; \
++} while(0)
++#define RECOMP_RETURNM(live) do { RECOMP_STATE_OUT(live); return; } while (0)
++
+ /* Indirect call through dispatch */
+ #define RECOMP_ICALL(target_va) do { \
+     uint32_t _va = (uint32_t)(target_va); \
+@@ -1373,7 +1443,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     if (!_fn) _fn = recomp_lookup(_va); \
+     if (!_fn) _fn = recomp_lookup_import(_va); \
+     if (_fn) { \
+-        uint32_t _caller = g_cur_func; \
++        uint32_t _caller = RECOMP_SELF; \
+         PUSH32(esp, RECOMP_RETADDR); \
+         RECOMP_FLAGS_OUT(); \
+         RECOMP_REGS_OUT(); \
+@@ -1435,9 +1505,16 @@ void recomp_trace_enter(uint32_t va);
+ #define RECOMP_ENTER(va) do { g_cur_func = (va); RECOMP_NATIVE_CHECK(va) RECOMP_FLAGS_IN(); recomp_trace_enter(va); } while (0)
+ #elif defined(RECOMP_NATIVE_RANGE)
+ #define RECOMP_ENTER(va) do { g_cur_func = (va); RECOMP_NATIVE_CHECK(va) RECOMP_FLAGS_IN(); } while (0)
++#elif defined(RECOMP_LOCAL_REGS)
++/* The function's own VA is a constant: no reload of g_cur_func at each call. */
++#define RECOMP_ENTER(va) const uint32_t _self = (va); g_cur_func = _self; RECOMP_FLAGS_IN()
++#define RECOMP_SELF _self
+ #else
+ #define RECOMP_ENTER(va) (g_cur_func = (va), RECOMP_FLAGS_IN())
+ #endif
++#ifndef RECOMP_SELF
++#define RECOMP_SELF g_cur_func
++#endif
+ /* A backward branch in lifted code: a loop. Every RECOMP_YIELD_EVERY of them,
+  * hand the machine to other guest threads if the host has a way to
+  * (native32_yield). A lifted spin-wait makes no native call, and native32
+@@ -1458,11 +1535,21 @@ RECOMP_WEAK uint32_t g_backedges;
+ #ifndef RECOMP_YIELD_EVERY
+ #define RECOMP_YIELD_EVERY 0x10000u
+ #endif
++#ifdef RECOMP_LOCAL_REGS
++/* Counted per activation, in a register: a loop that never ends still gets
++ * there in the frame that runs it. */
++#define RECOMP_BACKEDGE() do { \
++    if (__builtin_expect(++_loops >= RECOMP_YIELD_EVERY, 0)) { \
++        _loops = 0; \
++        if (recomp_yield_hook) { RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); } \
++    } } while (0)
++#else
+ #define RECOMP_BACKEDGE() do { \
+     if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { \
+         g_backedges = 0; \
+         RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); \
+     } } while (0)
++#endif
+ 
+ /* Host hook before the instruction at `va` (Lifter hook_sites). The host
+  * sees and may change the guest registers, memory and x87 stack; the lazy
+diff --git a/tools/lift/addressing.py b/tools/lift/addressing.py
+new file mode 100644
+index 0000000..d0989ac
+--- /dev/null
++++ b/tools/lift/addressing.py
+@@ -0,0 +1,183 @@
++#!/usr/bin/env python3
++"""Add small displacements after the guest base, and keep esp in 64 bits.
++
++    addressing.py <file.c | directory> ...     rewrite generated files in place
++
++MEM32(esi + 0x3C) adds in 32 bits and then adds the base of guest memory, so a
++64-bit host spends three instructions per access and cannot share any of it
++between two fields of one object. Rewritten as MEM32O(esi, 0x3C) the base goes
++on first: one shared register per pointer, one instruction per field.
++
++The two differ only when register + displacement leaves the 32-bit range. With
++|displacement| < 0x7000 that needs a register within 0x7000 of either end, and
++then the x86 address itself falls in the first or last 64 KB, which a process
++never maps: such an access faults either way. Larger displacements (tables
++indexed by a register that may be negative) are left alone.
++
++esp goes further: a 64-bit local (RECOMP_ESP64) that pushes, pops and frame
++adjustments move without wrapping, so a whole run of them shares one base.
++Every other assignment to it is truncated and every other read goes through
++esp32, i.e. sees the 32-bit register. Run after the other passes, which match
++the plain forms. Rewriting is idempotent.
++"""
++import os
++import re
++import sys
++
++LIMIT = 0x7000
++# A block this long is a table initialiser: thousands of stores off one shared
++# base keep LLVM comparing pairs for half an hour. It stays as it was, with the
++# esp that wraps at 32 bits it was written for.
++HUGE = 1000
++ESP32 = '#undef RECOMP_ESP_T\n#define RECOMP_ESP_T uint32_t\n'
++ESP64 = '\n#undef RECOMP_ESP_T\n#ifdef RECOMP_ESP64\n#define RECOMP_ESP_T uint64_t\n#else\n#define RECOMP_ESP_T uint32_t\n#endif'
++_START = re.compile(r'^void (\w+)\(void\) \{$', re.M)
++_COMMENT = re.compile(r'(/\*.*?\*/)')
++_ACCESS = re.compile(r'\b(MEM8|MEM16|MEM32|MEM64|ADDR|rdm32|rdm64|rdmf32|rdmf64|wrm32|wrm64|rdv128|wrv128)\(')
++_DISP = re.compile(r'^(.*) \+ (0x[0-9A-Fa-f]+|\d+|\(-(?:0x[0-9A-Fa-f]+|\d+)\))$', re.S)
++_PLAIN = re.compile(r'[\w\s()+*-]+')
++_REG = re.compile(r'\b(?:e[a-ds][xip]|e[bs]p|edi)\b')
++_ESP = re.compile(r'\besp\b')
++# What may move esp without a truncation: constants well inside the range.
++_STEP = re.compile(r'(?<![\w.])esp = esp(?: ([+-]) (0x[0-9A-Fa-f]+|\d+)u?| \+ \(-(0x[0-9A-Fa-f]+|\d+)\))?;')
++_ADD = re.compile(r'(?<![\w.])esp ([+-])= (0x[0-9A-Fa-f]+|\d+)u?;')
++_SET = re.compile(r'(?<![\w.])esp = ([^;]*);')
++
++
++def _end(s, i):
++    """Index just past the first argument starting at i, or -1."""
++    depth = 1
++    for j in range(i, len(s)):
++        c = s[j]
++        if c == '(':
++            depth += 1
++        elif c == ')':
++            depth -= 1
++            if depth == 0:
++                return j
++        elif c == ',' and depth == 1:
++            return j
++    return -1
++
++
++def accesses(s):
++    out, pos = [], 0
++    while True:
++        m = _ACCESS.search(s, pos)
++        if not m:
++            out.append(s[pos:])
++            return ''.join(out)
++        e = _end(s, m.end())
++        if e < 0:                       # an expression split over lines
++            out.append(s[pos:m.end()])
++            pos = m.end()
++            continue
++        arg, name = accesses(s[m.end():e]), m.group(1)
++        d = _DISP.match(arg)
++        base, off = (d.group(1), d.group(2)) if d else (arg, '0')
++        if d and not (abs(int(off.strip('()'), 0)) < LIMIT and _PLAIN.fullmatch(base) and _REG.search(base)
++                      and base.count('(') == base.count(')')):
++            base, off, d = arg, '0', None
++        if base == 'esp':
++            new = f'{name}S({off}'
++        elif d:
++            new = f'{name}O({base}, {off}'
++        else:
++            new = f'{name}({arg}'
++        out += [s[pos:m.start()], new]
++        pos = e
++
++
++def stack(s):
++    """Uses of esp left over once the accesses are done."""
++    if not _ESP.search(s):
++        return s
++    keep = []
++
++    def hold(text):
++        keep.append(text)
++        return f'\x00{len(keep) - 1}\x00'
++
++    def step(m):
++        n = m.group(2) or m.group(3)
++        return hold(m.group(0)) if n is None or int(n, 0) < 0x1000000 else m.group(0)
++    s = _STEP.sub(step, s)
++    s = _ADD.sub(lambda m: hold(m.group(0)) if int(m.group(2), 0) < 0x1000000 else f'esp = esp {m.group(1)} {m.group(2)}u;', s)
++    s = re.sub(r'\b(PUSH32|PUSH16|POP32)\(esp, ', lambda m: hold(m.group(0)), s)
++    s = re.sub(r'\bSET_LO16\(esp, ', lambda m: hold(m.group(0)), s)   # masks, so the upper half stays 0
++    s = re.sub(r'\b(POP32_VAL|POP16_VAL)\(esp\)', lambda m: hold(m.group(0)), s)
++    s = _SET.sub(lambda m: hold('esp = (uint32_t)(') + m.group(1) + ');', s)
++    if re.search(r'(?:^|[(,=])\s*&\(?\s*esp\b|\besp\b\s*(?:[-+*/&|^%]|<<|>>)?=(?!=)|\b(?:SET_\w+|BSWAP32|POP32)\((?:[^;()]*, )?esp\b|\+\+esp|--esp|esp\+\+|esp--', s):
++        raise ValueError('unknown write to esp: ' + s)
++    s = _ESP.sub('esp32', s)
++    while '\x00' in s:
++        s = re.sub('\x00(\\d+)\x00', lambda m: keep[int(m.group(1))], s)
++    return s
++
++
++def rewrite_function(text):
++    if 'RECOMP_REGS_LOCALS\n' not in text:
++        return text
++    if max(b.count('\n') for b in re.split(r'^L_\w+:', text, flags=re.M)) > HUGE:
++        return ESP32 + text + ESP64
++    lines = []
++    for line in text.split('\n'):
++        if '(' in line or 'esp' in line:
++            parts = _COMMENT.split(line)
++            # Comments stay; an access never spans one except as `/* note */ expr`.
++            line = ''.join(p if i & 1 else stack(accesses(p)) for i, p in enumerate(parts))
++        lines.append(line)
++    return '\n'.join(lines)
++
++
++def rewrite(source):
++    out, pos = [], 0
++    for m in _START.finditer(source):
++        if m.start() < pos:
++            continue
++        end = source.find('\n}\n', m.end())
++        end = len(source) if end < 0 else end + 2
++        out.append(source[pos:m.start()])
++        body = source[m.start():end]
++        out.append(body if 'esp32' in body or source.endswith(ESP32, 0, m.start()) or re.search(r'\b(?:MEM\d+|rdm\w*|wrm\w*)[OS]\(', body) else rewrite_function(body))
++        pos = end
++    out.append(source[pos:])
++    return ''.join(out)
++
++
++def _selftest():
++    def f(s):
++        return stack(accesses(s))
++    assert f('eax = MEM32(esi + 0x3C);') == 'eax = MEM32O(esi, 0x3C);'
++    assert f('eax = MEM32(MEM32(esp + 0x8) + 0x4);') == 'eax = MEM32(MEM32S(0x8) + 0x4);'
++    assert f('wrm32(ebp + (-0x8), l_xmm[0].u32[0]);') == 'wrm32O(ebp, (-0x8), l_xmm[0].u32[0]);'
++    assert f('eax = MEM32(eax * 4 + 0xE858B0);') == 'eax = MEM32(eax * 4 + 0xE858B0);'
++    assert f('eax = MEM32(esp + ecx * 4 + 0x70);') == 'eax = MEM32O(esp32 + ecx * 4, 0x70);'
++    assert f('esp = esp - 0x160u;') == 'esp = esp - 0x160u;'
++    assert f('esp = esp & 0xFFFFFFF0u;') == 'esp = (uint32_t)(esp32 & 0xFFFFFFF0u);'
++    assert f('esp = esp + 0xFFFFFFF0u;') == 'esp = (uint32_t)(esp32 + 0xFFFFFFF0u);'
++    assert f('PUSH32(esp, esp);') == 'PUSH32(esp, esp32);'
++    assert f('esp += 8; RECOMP_RETURNM(0x0);') == 'esp += 8; RECOMP_RETURNM(0x0);'
++    assert f('esp = ebp; ebp = POP32_VAL(esp);') == 'esp = (uint32_t)(ebp); ebp = POP32_VAL(esp);'
++    assert f('eax = eax & esp;') == 'eax = eax & esp32;'
++    assert f('PUSH32(esp, MEM32(esp + 0x4));') == 'PUSH32(esp, MEM32S(0x4));'
++
++
++def _one(path):
++    with open(path, encoding='utf-8', newline='') as fh:
++        src = fh.read()
++    new = rewrite(src)
++    if new != src:
++        with open(path, 'w', encoding='utf-8', newline='') as fh:
++            fh.write(new)
++    return new != src
++
++
++if __name__ == '__main__':
++    from multiprocessing import Pool
++    _selftest()
++    files = []
++    for p in sys.argv[1:]:
++        files += [os.path.join(p, n) for n in sorted(os.listdir(p)) if re.search(r'recomp_\d+\.c$', n)] if os.path.isdir(p) else [p]
++    with Pool(min(6, max(1, len(files)))) as pool:
++        print(f'addressing: {sum(pool.map(_one, files, 1))} file(s) rewritten')
+diff --git a/tools/lift/local_x87.py b/tools/lift/local_x87.py
+new file mode 100644
+index 0000000..78db1ff
+--- /dev/null
++++ b/tools/lift/local_x87.py
+@@ -0,0 +1,348 @@
++#!/usr/bin/env python3
++"""Keep the x87 stack of each straight-line run in locals.
++
++    local_x87.py <file.c | directory> ...     rewrite generated files in place
++
++MSVC's 2008-era x87 code is overwhelmingly `fld x ... fstp y` inside one basic
++block, yet every fp_push/fp_pop moved the window index in memory, checked it
++against the ends of the buffer and stored and reloaded the value. Here the
++stack is followed symbolically between two points where anything else could
++look at it (labels, jumps, calls, returns, hooks, back edges, statements this
++pass does not understand):
++
++    fp_push(A);                              _x0 = (double)(A);
++    { double _v = fp_pop(); _st[0] *= _v; }  { double _v = _x0; _x2 = _x1 * (_v); }
++
++and only what is left on the stack goes back to the window, with one index
++update (RECOMP_X87_COMMIT). The int64 shadow of `fild qword` (g_st_i64) follows
++its value the same way. Needs RECOMP_X87_WINDOW: values above the old top are
++stored at negative offsets before the index moves. Rewriting is idempotent.
++"""
++import os
++import re
++import sys
++
++MARK = 'RECOMP_X87_LOCALS('
++_START = re.compile(r'^void (\w+)\(void\) \{$', re.M)
++_LOCALS = '    RECOMP_REGS_LOCALS\n'
++_TOUCH = re.compile(r'\b(?:_st|g_st|g_st_i64|_fp_top|g_fp_top|g_fp_sp|fp_push|fp_push_i64|fp_pop|fp_xch)\b')
++_COMMENT = re.compile(r'/\*.*?\*/')
++# Anything that leaves the run, or lets other code see the register file.
++_LEAVES = re.compile(r'(?m)^\s*\w+:|\b(?:goto|return|switch|case|default|setjmp|longjmp)\b|\bsub_[0-9A-F]+\b|\bblur_\w+|\bnfs_\w+'
++                     r'|\bRECOMP_(?!FLAGS_IN\b|FLAGS_OUT\b|PF\b)\w+')
++_ST = re.compile(r'\b_st\[([0-7])\]')
++_SH = re.compile(r'\bg_st_i64\[([0-7])\]')
++_ASSIGN = re.compile(r'_st\[([0-7])\] ([-+*/]?)= (.*)')
++_SHASSIGN = re.compile(r'g_st_i64\[([0-7])\] = (.*)')
++_LOGIC = re.compile(r'\?|&&|\|\|')
++
++
++class Unknown(Exception):
++    pass
++
++
++def _call_arg(stmt, name):
++    """The argument of `name(...)` when the whole statement is that call."""
++    if not stmt.startswith(name + '(') or not stmt.endswith(')'):
++        return None
++    depth = 0
++    for i in range(len(name), len(stmt)):
++        depth += (stmt[i] == '(') - (stmt[i] == ')')
++        if depth == 0:
++            return stmt[len(name) + 1:-1] if i == len(stmt) - 1 else None
++    return None
++
++
++class Run:
++    """The stack since the last commit. An entry is [value, shadow, home]:
++    value/shadow are C expressions (a local or a constant) or None while the
++    entry still lives only in the window at _st[home]."""
++
++    def __init__(self, fn):
++        self.fn = fn
++        self.reset()
++
++    def reset(self):
++        self.stack = [[None, None, h] for h in range(8)]
++        self.delta = 0          # net pushes
++        self.n = 0
++        self.touched = False
++
++    def copy(self):
++        return ([e[:] for e in self.stack], self.delta, self.n, self.touched)
++
++    def restore(self, s):
++        self.stack, self.delta, self.n, self.touched = s
++
++    def new(self):
++        i = self.n
++        self.n += 1
++        self.fn.need = max(self.fn.need, self.n)
++        return i
++
++    def at(self, k):
++        if k >= len(self.stack):
++            raise Unknown('below ST(7)')
++        return self.stack[k]
++
++    def value(self, k, pre):
++        e = self.at(k)
++        if e[0] is None:
++            i = self.new()
++            pre.append(f'_x{i} = _st[{e[2]}];')
++            e[0] = f'_x{i}'
++        return e[0]
++
++    def shadow(self, k, pre):
++        e = self.at(k)
++        if e[1] is None:
++            i = self.new()
++            self.fn.ineed = max(self.fn.ineed, i + 1)
++            pre.append(f'_i{i} = g_st_i64[{e[2]}];')
++            e[1] = f'_i{i}'
++        return e[1]
++
++    def reads(self, expr, pre):
++        expr = _SH.sub(lambda m: self.shadow(int(m.group(1)), pre), expr)
++        expr = _ST.sub(lambda m: self.value(int(m.group(1)), pre), expr)
++        if re.search(r'\b_fp_top\b', expr):
++            expr = re.sub(r'\b_fp_top\b', f'(_fp_top + ({self.delta}))', expr)
++        if _TOUCH.search(expr):
++            raise Unknown(expr)
++        return expr
++
++    def push(self, value, shadow):
++        self.stack.insert(0, [value, shadow, None])
++        self.delta += 1
++        if self.delta > 7:
++            raise Unknown('too deep')
++
++    def pop(self, pre):
++        v = self.value(0, pre)
++        self.drop()
++        return v
++
++    def drop(self):
++        self.at(0)
++        self.stack.pop(0)
++        self.delta -= 1
++
++    def simple(self, s):
++        """One simple statement (no trailing ;) to its replacement."""
++        if not _TOUCH.search(s):
++            return s + ';'
++        pre = []
++        arg = _call_arg(s, 'fp_push')
++        if arg is not None:
++            arg = self.reads(arg, pre)
++            i = self.new()
++            self.push(f'_x{i}', '0')
++            return ' '.join(pre + [f'_x{i} = (double)({arg});'])
++        arg = _call_arg(s, 'fp_push_i64')
++        if arg is not None:
++            arg = self.reads(arg, pre)
++            i = self.new()
++            self.fn.ineed = max(self.fn.ineed, i + 1)
++            self.push(f'_x{i}', f'_i{i}')
++            return ' '.join(pre + [f'_i{i} = (int64_t)({arg}); _x{i} = (double)_i{i};'])
++        arg = _call_arg(s, 'fp_xch')
++        if arg is not None:
++            k = int(arg)
++            self.at(k)
++            self.stack[0], self.stack[k] = self.stack[k], self.stack[0]
++            return ';'
++        if s in ('fp_pop()', '(void)fp_pop()'):
++            self.drop()
++            return ';'
++        m = _ASSIGN.fullmatch(s)
++        if m:
++            k, op, rhs = int(m.group(1)), m.group(2), m.group(3)
++            e = self.at(k)
++            src = _ST.fullmatch(rhs)
++            if src and not op:
++                value = self.value(int(src.group(1)), pre)
++            else:
++                rhs = self.reads(rhs, pre)
++                if op:
++                    rhs = f'{self.value(k, pre)} {op} ({rhs})'
++                i = self.new()
++                pre.append(f'_x{i} = (double)({rhs});')
++                value = f'_x{i}'
++            # The shadow stays with the slot; it must not go stale in the window.
++            self.shadow(k, pre)
++            e[0], e[2] = value, None
++            return ' '.join(pre) or ';'
++        m = _SHASSIGN.fullmatch(s)
++        if m:
++            e = self.at(int(m.group(1)))
++            value = self.reads(m.group(2), pre)
++            if not re.fullmatch(r'_i\d+|0', value):
++                raise Unknown(s)
++            self.value(int(m.group(1)), pre)
++            e[1], e[2] = value, None
++            return ' '.join(pre) or ';'
++        if re.search(r'\b(?:_st|g_st_i64)\[\d\]\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)', s):
++            raise Unknown(s)
++        if re.match(r'(?:if|for|while|do|else)\b', s):
++            raise Unknown(s)
++        pops = len(re.findall(r'\bfp_pop\(\)', s))
++        if pops > 1 or pops and (_ST.search(s) or _SH.search(s) or _LOGIC.search(s) or '_fp_top' in s):
++            raise Unknown(s)
++        if pops:
++            s = re.sub(r'\bfp_pop\(\)', self.pop(pre), s)
++        return ' '.join(pre + [self.reads(s, pre) + ';'])
++
++    def statement(self, text):
++        """A whole line. Raises Unknown (leaving the state alone) when unsure."""
++        saved = self.copy()
++        need, ineed = self.fn.need, self.fn.ineed
++        try:
++            notes = _COMMENT.findall(text)
++            code = _COMMENT.sub('', text).strip()
++            if '"' in code or "'" in code or not code:
++                raise Unknown(code)
++            block = code.startswith('{') and code.endswith('}')
++            inner = code[1:-1].strip() if block else code
++            if '{' in inner or '}' in inner or not inner.endswith(';'):
++                raise Unknown(code)
++            out = [self.simple(p.strip()) for p in inner[:-1].split(';') if p.strip()]
++            out = [o for o in out if o != ';']
++            body = ' '.join(out)
++            if block and body:
++                body = '{ ' + body + ' }'
++            self.touched = True
++            return ('    ' + ' '.join([body] * bool(body) + notes)).rstrip() or '    ;'
++        except Unknown:
++            self.restore(saved)
++            self.fn.need, self.fn.ineed = need, ineed
++            raise
++
++    def commit(self):
++        """Lines that put the stack back into the window."""
++        if not self.touched:
++            return []
++        out, pre = [], []
++        live = []
++        for pos, e in enumerate(self.stack[:8]):
++            slot = pos - self.delta           # relative to the old index
++            if e[2] == slot:
++                continue
++            v, sh = self.value(pos, pre), self.shadow(pos, pre)
++            live.append(f'_st[{slot}] = {v}; g_st_i64[{slot}] = {sh};')
++        out = pre + live
++        if self.delta:
++            out.append(f'RECOMP_X87_COMMIT({self.delta});')
++        self.reset()
++        return ['    ' + ' '.join(out)] if out else []
++
++
++class Function:
++    def __init__(self):
++        self.need = self.ineed = 0
++
++    def rewrite(self, text):
++        lines = text.split('\n')
++        out, run = [], Run(self)
++        i = 0
++        while i < len(lines):
++            # One statement: lines until the braces balance.
++            j, depth = i, 0
++            while True:
++                code = _COMMENT.sub('', lines[j])
++                depth += code.count('{') - code.count('}')
++                j += 1
++                if depth <= 0 or j >= len(lines):
++                    break
++            stmt = lines[i:j]
++            i = j
++            whole = '\n'.join(stmt)
++            code = _COMMENT.sub('', whole)
++            if _LEAVES.search(code) or code.startswith('}'):
++                out += run.commit() + stmt
++                continue
++            if not _TOUCH.search(code):
++                out += stmt
++                continue
++            if len(stmt) == 1:
++                try:
++                    out.append(run.statement(stmt[0]))
++                    continue
++                except Unknown:
++                    out += run.commit()
++                    # A fresh run often manages what a deep one could not.
++                    try:
++                        out.append(run.statement(stmt[0]))
++                        continue
++                    except Unknown:
++                        run.reset()
++            else:
++                out += run.commit()
++            out += stmt
++        return '\n'.join(out)
++
++
++def rewrite_function(text):
++    if _LOCALS not in text or not _TOUCH.search(_COMMENT.sub('', text)):
++        return text
++    head, body = text.split(_LOCALS, 1)
++    fn = Function()
++    body = fn.rewrite(body)
++    if not fn.need:
++        return text
++    names = lambda p, n: ', '.join(f'{p}{i}' for i in range(n))
++    decl = f'    double {names("_x", fn.need)}; /* {MARK}) */\n'
++    if fn.ineed:
++        decl += f'    int64_t {names("_i", fn.ineed)};\n'
++    return head + _LOCALS + decl + body
++
++
++def rewrite(source):
++    if MARK in source:
++        return source
++    out, pos = [], 0
++    for m in _START.finditer(source):
++        if m.start() < pos:
++            continue
++        end = source.find('\n}\n', m.end())
++        end = len(source) if end < 0 else end + 2
++        out.append(source[pos:m.start()])
++        out.append(rewrite_function(source[m.start():end]))
++        pos = end
++    out.append(source[pos:])
++    return ''.join(out)
++
++
++def _files(paths):
++    for p in paths:
++        if os.path.isdir(p):
++            for name in sorted(os.listdir(p)):
++                if name.endswith('.c'):
++                    yield os.path.join(p, name)
++        else:
++            yield p
++
++
++def _selftest():
++    src = ('void sub_00401000(void) {\n    RECOMP_REGS_LOCALS\n    RECOMP_ENTER(0x00401000u);\n'
++           '    fp_push(*(float*)&MEM32(esi)); /* fld */\n    eax = 1;\n'
++           '    { float _v = (float)fp_pop(); *(float*)ADDR(esi + 0x8) = _v; } /* fstp */\n'
++           '    fp_push(1.0);\n    fp_xch(1);\n    RECOMP_RETURN();\n}\n')
++    out = rewrite(src)
++    assert '_x0 = (double)(*(float*)&MEM32(esi));' in out, out
++    assert '{ float _v = (float)_x0; *(float*)ADDR(esi + 0x8) = _v; }' in out, out
++    assert '_st[-1] = _x2; g_st_i64[-1] = _i3; _st[0] = _x1; g_st_i64[0] = 0; RECOMP_X87_COMMIT(1);' in out, out
++    assert rewrite(out) == out
++
++
++if __name__ == '__main__':
++    _selftest()
++    changed = 0
++    for path in _files(sys.argv[1:]):
++        with open(path, encoding='utf-8', newline='') as fh:
++            src = fh.read()
++        new = rewrite(src)
++        if new != src:
++            with open(path, 'w', encoding='utf-8', newline='') as fh:
++                fh.write(new)
++            changed += 1
++    print(f'local_x87: {changed} file(s) rewritten')
+diff --git a/tools/lift/state_flow.py b/tools/lift/state_flow.py
+new file mode 100644
+index 0000000..b7a2039
+--- /dev/null
++++ b/tools/lift/state_flow.py
+@@ -0,0 +1,475 @@
++#!/usr/bin/env python3
++"""Which volatile guest state really crosses each call and return.
++
++    state_flow.py --image Blur.exe [--image ...] [--const file]... <dir> [<dir>...]
++
++Lifted functions hand the lazy flags, the SSE registers and the general
++registers over through the register file at every call and `ret`, because a few
++of them do return results in flags or take arguments in xmm registers (CRT
++helpers, LTCG). For nearly all the rest those stores, and the arithmetic that
++only feeds them, are dead. This pass solves liveness over the whole program
++(functions, direct calls, tail jumps, and one summary node for everything
++reached through a pointer) and rewrites
++
++    RECOMP_CALL(sub_X);                  -> RECOMP_CALLM(sub_X, mask);
++    RECOMP_FLAGS_OUT(); .. RECOMP_RETURN -> RECOMP_RETURNM(mask)
++
++where mask names the state to store (bits: 0-3 flag kind, a, b, cf; 12-14 eax,
++ecx, edx; 4-11 say what is known of xmm0-7, which the macros store anyway).
++Calls through pointers, tail jumps and the other registers stay as they were.
++State is dropped only when no path reads it before writing it: a function that
++does not touch a register passes it on, so "live after the call" reaches into
++the callee. Text the parser does not recognise counts as reading everything it
++names. The first directory is the program of --image: a function of it can be
++reached through a pointer when its VA occurs in an image (original and unpacked
++copies differ) outside direct calls, or in a --const file (native sources). Every function of the other
++directories can be.
++"""
++import bisect
++import os
++import re
++import struct
++import sys
++import time
++
++# Analysis variables: 4 flags, xmm low lanes, xmm upper lanes, 3 registers.
++F = {'_flag_k': 1, '_flag_a': 2, '_flag_b': 4, '_cf': 8}
++LO, HI, GP = 4, 12, 20
++R = {'eax': 1 << GP, 'ecx': 2 << GP, 'edx': 4 << GP}
++FLAGS, XMM, GPR = 15, 0xFFFF << 4, 7 << GP
++ALL = FLAGS | XMM | GPR
++
++_START = re.compile(r'^void sub_([0-9A-F]+)\(void\) \{', re.M)
++_COMMENT = re.compile(r'/\*.*?\*/')
++_LABEL = re.compile(r'^(L_\w+):')
++_GOTO = re.compile(r'\bgoto (L_\w+)')
++_VARS = re.compile(r'\b(_flag_[kab]|_cf|eax|ecx|edx)\b|\bl_xmm\[([0-7])\](?:\.[fui](32|64)\[(\d)\])?|\b(l_xmm|g_xmm|PUSHAD|POPAD|CPUID|RECOMP_HOOK|RECOMP_HOST_SETJMP|__rdtsc)\b')
++_CALL = re.compile(r'^RECOMP_CALL\(sub_([0-9A-F]+)\);$')
++_ICALL = re.compile(r'^RECOMP_ICALL\((.*)\);$')
++_ITAIL = re.compile(r'RECOMP_ITAIL\((.*?)\); RECOMP_RETURN\(\);')
++_RET = re.compile(r'^RECOMP_FLAGS_OUT\(\); (esp \+= [0-9A-Fa-fxu]+;) RECOMP_RETURN\(\);$')
++_SET = re.compile(r'(_flag_[kab]|_cf|eax|ecx|edx|l_xmm\[[0-7]\](?:\.[fui](?:32|64)\[\d\])?) = (.*)', re.S)
++_COPY = re.compile(r'l_xmm\[([0-7])\]')
++_ZERO = re.compile(r'\{ V128 _s = l_xmm\[(\d)\]; V128 _d = l_xmm\[\1\]; _d\.u64\[0\] \^= _s\.u64\[0\]; _d\.u64\[1\] \^= _s\.u64\[1\]; l_xmm\[\1\] = _d; \}')
++_NZIF = re.compile(r'if \((?:0x)?0*[1-9A-Fa-f][0-9A-Fa-f]*u?\) ')
++
++
++def uses(text):
++    u = 0
++    for m in _VARS.finditer(text):
++        v, n, w, lane, odd = m.groups()
++        if v:
++            u |= F.get(v) or R[v]
++        elif odd:
++            u |= XMM if 'xmm' in odd else GPR if odd in ('PUSHAD', 'POPAD', 'CPUID', '__rdtsc') else ALL
++        else:
++            n = int(n)
++            low = w == '32' and lane == '0'
++            high = w == '32' and lane != '0' or w == '64' and lane == '1'
++            u |= (0 if high else 1 << (LO + n)) | (0 if low else 1 << (HI + n))
++    return u
++
++
++def simple(s, ops):
++    """One simple statement as ops, in execution order."""
++    s = s.strip()
++    if not s:
++        return
++    m = _SET.fullmatch(s)
++    if m:
++        dst, rhs = m.groups()
++        c = _COPY.fullmatch(rhs)
++        d = _COPY.fullmatch(dst)
++        if c and d:
++            ops.append(('c', int(d.group(1)), int(c.group(1))))
++            return
++        if '=' in re.sub(r'[=!<>]=', '', rhs):
++            ops.append(('g', uses(s), 0))      # chained assignment: no kill
++            return
++        if dst in F:
++            kill = F[dst]
++        elif dst in R:
++            kill = R[dst]
++        elif d:
++            kill = (1 << LO | 1 << HI) << int(d.group(1))
++        else:
++            n, w, lane = int(dst[6]), dst[-5:-3], dst[-2]
++            kill = 1 << (LO + n) if lane == '0' else 0
++        ops.append(('g', uses(rhs), kill))
++        return
++    ops.append(('g', uses(s), 0))
++
++
++def effects(code, ops):
++    """A whole (comment-free) non-control statement."""
++    if not _VARS.search(code):
++        return
++    code = code.strip()
++    z = _ZERO.fullmatch(code)
++    if z:
++        ops.append(('g', 0, (1 << LO | 1 << HI) << int(z.group(1))))
++        return
++    m = _NZIF.match(code)
++    if m:                                    # if (5u) ...: always taken
++        code = code[m.end():].strip()
++    if code.startswith('{') and code.endswith('}'):
++        inner = code[1:-1].strip()
++        if '{' not in inner and not re.search(r'\b(?:if|for|while|do|else)\b', inner):
++            for part in inner.split(';'):
++                part = re.sub(r'^(?:uint32_t|int32_t|int64_t|uint64_t|int|float|double|V128|uint16_t|uint8_t) (?=_)', '', part.strip())
++                simple(part, ops)
++            return
++    elif '{' not in code and code.endswith(';') and not re.search(r'\b(?:if|for|while|do|else|switch)\b', code):
++        for part in code.split(';'):
++            simple(part, ops)
++        return
++    ops.append(('g', uses(code), 0))
++
++
++class Func:
++    __slots__ = ('va', 'file', 'line', 'blocks', 'succ', 'calls', 'livein', 'out', 'callers', 'tails', 'taken', 'sites', 'indirect')
++
++
++def parse(va, lines, first):
++    f = Func()
++    f.va, f.line = va, first
++    f.calls, f.sites, f.indirect = set(), [], False
++    f.livein = f.out = 0
++    f.callers, f.tails, f.taken = set(), set(), False
++    labels, blocks, succ = {}, [[]], [[]]
++    ops = blocks[0]
++    i, n = 0, len(lines)
++    live = True
++
++    def block(fall):
++        blocks.append([])
++        succ.append([])
++        if fall:
++            succ[-2].append(len(blocks) - 1)
++        return blocks[-1]
++
++    while i < n:
++        j, depth, parts = i, 0, []
++        while True:
++            c = _COMMENT.sub('', lines[j])
++            parts.append(c)
++            depth += c.count('{') - c.count('}')
++            j += 1
++            if depth <= 0 or j >= n:
++                break
++        here, i = i, j
++        code = '\n'.join(parts).strip()
++        if not code or code[0] == '#' or code == '}':
++            continue
++        m = _LABEL.match(code)
++        if m:
++            ops = block(live)
++            labels[m.group(1)] = len(blocks) - 1
++            live = True
++            continue
++        if code.startswith(('RECOMP_REGS_LOCALS', 'RECOMP_XMM_LOCALS', 'RECOMP_ENTER(')) or re.match(r'(?:int|uint32_t|double|int64_t) _(?:fpu_cmp|df|cf|flag_[ak]|x0|i0)\b', code):
++            continue
++        if code == 'RECOMP_FLAGS_IN();' or code == 'RECOMP_BACKEDGE();':
++            continue
++        m = _CALL.match(code)
++        if m:
++            callee = int(m.group(1), 16)
++            ops.append(('d', callee, len(f.sites)))
++            f.sites.append((first + here, 'd', callee))
++            f.calls.add(callee)
++            continue
++        m = _ICALL.match(code)
++        if m:
++            ops.append(('i', uses(m.group(1)), len(f.sites)))
++            f.sites.append((first + here, 'i', 0))
++            f.indirect = True
++            continue
++        m = _RET.match(code)
++        if m:
++            ops.append(('r', 0, 0))
++            f.sites.append((first + here, 'r', 0))
++            ops, live = block(False), False
++            continue
++        if 'RECOMP_RETURN' in code or 'RECOMP_ITAIL' in code or 'RECOMP_UNIMPL' in code or re.search(r'\breturn\b', code):
++            # These exits keep storing everything; what matters is what the
++            # code behind them reads. RECOMP_UNIMPL stops the program.
++            t = re.search(r'RECOMP_ITAIL\((?:0x([0-9A-F]+)u|[^;]*)\);', code)
++            if t:
++                target = int(t.group(1), 16) if t.group(1) else 0
++                cond = (1,) if code.startswith('if') else ()
++                ops.append(('t', target, uses(code[:t.start()]) | uses(t.group(0))) + cond)
++                f.indirect = True
++                f.calls.add(-target)
++            elif 'RECOMP_UNIMPL' in code:
++                ops.append(('g', 0, ALL))
++            else:
++                ops.append(('g', ALL, 0))
++            targets = _GOTO.findall(code)
++            succ[-1] += targets
++            if not targets and not code.startswith('if'):
++                ops, live = block(False), False
++            continue
++        targets = _GOTO.findall(code)
++        if targets:
++            ops.append(('g', uses(code), 0))
++            succ[-1] += targets
++            always = re.fullmatch(r'goto L_\w+;', code)
++            ops = block(not always)
++            live = not always
++            continue
++        effects(code, ops)
++    f.succ = [[labels[s] if isinstance(s, str) else s for s in b if not isinstance(s, str) or s in labels] for b in succ]
++    missing = any(isinstance(s, str) and s not in labels for b in succ for s in b)
++    if missing:
++        raise ValueError(f'sub_{va:08X}: jump to an unknown label')
++    if live and ops is blocks[-1]:
++        ops.append(('r', 0, 0))              # falls off the end: an exit
++    # Merge neighbouring gen/kill ops.
++    f.blocks = []
++    for b in blocks:
++        out = []
++        for o in reversed(b):
++            if o[0] == 'g' and out and out[-1][0] == 'g':
++                p = out[-1]                  # p runs after o
++                out[-1] = ('g', o[1] | (p[1] & ~o[2]), o[2] | p[2])
++            else:
++                out.append(o)
++        f.blocks.append(out)                 # kept in backward order
++    return f
++
++
++class Program:
++    def __init__(self):
++        self.f = {}
++        self.any_in = GPR                    # live into anything behind a pointer (natives read the registers)
++        self.any_out = R['eax'] | R['edx']   # live after some indirect call; natives read eax:edx
++
++    def flow(self, f, record=None):
++        """Solve one function; returns its live-in. record(site, mask) at the end."""
++        n = len(f.blocks)
++        livein = [0] * n
++        out = f.out | (self.any_out if f.taken else 0)
++        after = {}
++
++        def run(b, live, final=False):
++            for o in f.blocks[b]:
++                k = o[0]
++                if k == 'g':
++                    live = (live & ~o[2]) | o[1]
++                elif k == 'c':
++                    d, s = o[1], o[2]
++                    lo, hi = live >> (LO + d) & 1, live >> (HI + d) & 1
++                    live &= ~((1 << LO | 1 << HI) << d)
++                    live |= lo << (LO + s) | hi << (HI + s)
++                elif k == 'd':
++                    after[o[2]] = live
++                    g = self.f.get(o[1])
++                    live = g.livein if g else ALL
++                    if final:
++                        record(o[2], live)
++                elif k == 'i':
++                    after[o[2]] = live
++                    live = self.any_in | o[1]
++                    if final:
++                        record(o[2], self.any_in)
++                elif k == 't':
++                    g = self.f.get(o[1])
++                    live = (g.livein | GPR if g else self.any_in | out) | o[2] | (live if o[3:] else 0)
++                else:
++                    live = out
++            return live
++
++        work = list(range(n))
++        pred = [[] for _ in range(n)]
++        for b, ss in enumerate(f.succ):
++            for s in ss:
++                pred[s].append(b)
++        pending = [True] * n
++        while work:
++            b = work.pop()
++            pending[b] = False
++            live = 0
++            for s in f.succ[b]:
++                live |= livein[s]
++            new = run(b, live)
++            if new != livein[b]:
++                livein[b] = new
++                for p in pred[b]:
++                    if not pending[p]:
++                        pending[p] = True
++                        work.append(p)
++        if record:
++            for b in range(n):
++                live = 0
++                for s in f.succ[b]:
++                    live |= livein[s]
++                run(b, live, True)
++        return livein[0], after
++
++    def solve(self):
++        todo, queued = list(self.f), set(self.f)
++        rounds = 0
++        taken = [v for v in self.f if self.f[v].taken]
++        indirect = [v for v in self.f if self.f[v].indirect]
++
++        def add(vs):
++            for v in vs:
++                if v in self.f and v not in queued:
++                    queued.add(v)
++                    todo.append(v)
++        while todo:
++            va = todo.pop()
++            queued.discard(va)
++            f = self.f[va]
++            rounds += 1
++            livein, after = self.flow(f)
++            if livein != f.livein:
++                assert livein & f.livein == f.livein
++                f.livein = livein
++                add(f.callers)
++                add(f.tails)
++                if f.taken and livein | self.any_in != self.any_in:
++                    self.any_in |= livein
++                    add(indirect)
++            for site, live in after.items():
++                _, kind, callee = f.sites[site]
++                if kind == 'd':
++                    g = self.f.get(callee)
++                    if g and g.out | live != g.out:
++                        g.out |= live
++                        add((callee,))
++                elif live | self.any_out != self.any_out:
++                    self.any_out |= live
++                    add(taken)
++            # What a tail jump reaches returns to our callers.
++            mine = f.out | (self.any_out if f.taken else 0)
++            for c in f.calls:
++                if c <= 0 and mine:
++                    g = self.f.get(-c)
++                    if g:
++                        if g.out | mine != g.out:
++                            g.out |= mine
++                            add((-c,))
++                    elif mine | self.any_out != self.any_out:
++                        self.any_out |= mine
++                        add(taken)
++        return rounds
++
++
++def pack(live):
++    """Analysis bits to the macro mask."""
++    x = (live >> LO | live >> HI) & 0xFF
++    return live & FLAGS | x << 4 | (live >> GP & 7) << 12
++
++
++def constants(image, known):
++    """VAs of known functions that occur in the image outside direct calls."""
++    import pefile
++    pe = pefile.PE(image, fast_load=True)
++    base = pe.OPTIONAL_HEADER.ImageBase
++    found = {base + pe.OPTIONAL_HEADER.AddressOfEntryPoint}
++    for s in pe.sections:
++        data = s.get_data()
++        for k in range(4):
++            part = data[k:len(data) - (len(data) - k) % 4]
++            found.update(known.intersection(struct.unpack(f'<{len(part) // 4}I', part)))
++    return found
++
++
++def main(argv):
++    images, consts, dirs, dry = [], [], [], False
++    it = iter(argv)
++    for a in it:
++        if a == '--image':
++            images.append(next(it))
++        elif a == '--dry':
++            dry = True
++        elif a == '--const':
++            consts.append(next(it))
++        else:
++            dirs.append(a)
++    t = time.time()
++    prog, sources = Program(), {}
++    for d in dirs:
++        for name in sorted(os.listdir(d)):
++            if not re.search(r'recomp_\d+\.c$', name):
++                continue
++            path = os.path.join(d, name)
++            src = open(path, encoding='utf-8', newline='').read()
++            if 'RECOMP_RETURNM(' in src:
++                sys.exit(f'{path}: already rewritten')
++            sources[path] = src.split('\n')
++            lines, k = sources[path], 0
++            while k < len(lines):
++                m = _START.match(lines[k])
++                if not m:
++                    k += 1
++                    continue
++                va = int(m.group(1), 16)
++                if lines[k].endswith('}'):           # one-line stub: unimplemented or native override
++                    f = parse(va, ['RECOMP_UNIMPL();' if 'override' not in lines[k] else 'return;'], k)
++                    k += 1
++                else:
++                    e = k + 1
++                    while lines[e] != '}':
++                        e += 1
++                    f = parse(va, lines[k + 1:e], k + 1)
++                    k = e + 1
++                f.file = path
++                f.taken = d != dirs[0]
++                if va in prog.f:
++                    raise SystemExit(f'sub_{va:08X} twice: modules overlap')
++                prog.f[va] = f
++    known = set(prog.f)
++    taken = set().union(*(constants(i, known) for i in images))
++    for c in consts:
++        text = open(c, encoding='utf-8', errors='replace').read()
++        taken |= known & {int(x, 16) for x in re.findall(r'\b(?:0x|sub_)([0-9A-Fa-f]{6,8})', text)}
++    for va in taken:
++        if va in prog.f:
++            prog.f[va].taken = True
++    for va, f in prog.f.items():
++        for c in f.calls:
++            g = prog.f.get(abs(c))
++            if g:
++                (g.callers if c > 0 else g.tails).add(va)
++            elif not g and c > 0:
++                raise SystemExit(f'sub_{va:08X} calls sub_{c:08X}, which is not here')
++    print(f'state_flow: {len(prog.f)} functions, {sum(f.taken for f in prog.f.values())} reachable through pointers ({time.time() - t:.0f} s)', flush=True)
++    rounds = prog.solve()
++    print(f'state_flow: solved after {rounds} visits ({time.time() - t:.0f} s); behind a pointer: live in {pack(prog.any_in):#06x}, live after {pack(prog.any_out):#06x}', flush=True)
++    stats = {'d': [0, 0, 0, 0], 'i': [0, 0, 0, 0], 'r': [0, 0, 0, 0]}
++    for va, f in prog.f.items():
++        masks = {}
++        prog.flow(f, lambda site, live: masks.__setitem__(site, live))
++        exit_live = f.out | (prog.any_out if f.taken else 0)
++        lines = sources[f.file]
++        for k, (line, kind, _) in enumerate(f.sites):
++            mask = pack(exit_live if kind == 'r' else masks.get(k, ALL))
++            st = stats[kind]
++            st[0] += 1
++            st[1] += bool(mask & 15)
++            st[2] += bool(mask >> 4 & 255)
++            st[3] += bin(mask >> 12).count('1')
++            s = lines[line]
++            if kind == 'd':
++                new = re.sub(r'RECOMP_CALL\((sub_[0-9A-F]+)\);', rf'RECOMP_CALLM(\1, {mask:#x});', s, count=1)
++            elif kind == 'i':
++                continue
++            else:
++                new = re.sub(r'RECOMP_FLAGS_OUT\(\); (esp \+= \w+;) RECOMP_RETURN\(\);', rf'\1 RECOMP_RETURNM({mask:#x});', s, count=1)
++            assert new != s, s
++            lines[line] = new
++    for k, name in (('d', 'calls'), ('i', 'indirect calls'), ('r', 'returns')):
++        n, fl, x, g = stats[k]
++        print(f'state_flow: {n} {name}: flags stay at {100 * fl / max(n, 1):.1f}%, xmm at {100 * x / max(n, 1):.1f}%, {g / max(n, 1):.2f} of eax/ecx/edx')
++    if dry:
++        return prog
++    for path, lines in sources.items():
++        with open(path, 'w', encoding='utf-8', newline='') as fh:
++            fh.write('\n'.join(lines))
++    print(f'state_flow: done ({time.time() - t:.0f} s)')
++
++
++if __name__ == '__main__':
++    main(sys.argv[1:])
+-- 
+2.54.0.windows.1
+

@@ -13,6 +13,16 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #endif
+#include <elf.h>
+#include <dlfcn.h>
+#include <unwind.h>
+#include <link.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <cstdarg>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -144,6 +154,7 @@ D3DPRESENT_PARAMETERS presentation(uint32_t address){
     result.Windowed=p[8];result.EnableAutoDepthStencil=p[9];result.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);result.Flags=p[11];result.FullScreen_RefreshRateInHz=p[12];result.PresentationInterval=D3DPRESENT_INTERVAL_IMMEDIATE;return result;
 }
 #include "d3d9_locks.inc"
+#include "driver_syscalls.inc"
 bool compressedFormat(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
 D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD usage,D3DRESOURCETYPE type){
     if(!compressedFormat(format)||(usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return format;
@@ -346,6 +357,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             if(testFlag("gpu_markers"))setenv("DXVK_ANDROID_MARKERS","1",1);
             if(testFlag("no_rp_barrier"))setenv("DXVK_ANDROID_RP_BARRIER","0",1);   // A/B of the Adreno render pass wait   // DXVK breadcrumbs: which render pass hung the GPU
             HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4]|D3DCREATE_MULTITHREADED,&parameters,&device);
+            if(testFlag("driver_syscalls"))driverCalls::install();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","D3D9 backbuffer %ux%u CreateDevice result=%08x",parameters.BackBufferWidth,parameters.BackBufferHeight,uint32_t(status));
             // Without a device the game carries on and faults later in its own
             // code (PowerVR GE8322 reports): after its retry also fails, stop
@@ -438,3 +450,4 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
 }
+bool guestTestFlag(const char* name){return testFlag(name);}
