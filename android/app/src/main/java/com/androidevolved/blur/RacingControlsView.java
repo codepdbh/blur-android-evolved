@@ -453,7 +453,7 @@ final class RacingControlsView extends View {
         java.util.Iterator<java.util.Map.Entry<Integer,Control>> it=fingers.entrySet().iterator();
         while(it.hasNext()) {
             java.util.Map.Entry<Integer,Control> finger=it.next();
-            if(e.findPointerIndex(finger.getKey())<0){release(finger.getValue());it.remove();}
+            if(e.findPointerIndex(finger.getKey())<0){release(finger.getValue());it.remove();invalidate();}
         }
         if(pointerId>=0&&e.findPointerIndex(pointerId)<0)pointerRelease();
     }
@@ -476,16 +476,20 @@ final class RacingControlsView extends View {
             if(c==null&&pointerId<0&&hit(e.getX(index),e.getY(index))==null){pointerId=id;pointerTouch(e.getX(index),e.getY(index),0);}
             release(fingers.put(id,c));hold(c);if(c!=null&&c.scan==STICK)steer(c,e.getX(index));
         } else if(action==MotionEvent.ACTION_MOVE) {
+            // A finger resting on a pedal sends moves all the time: redraw (on
+            // the UI's render thread, next to the game's) only when one counts.
+            boolean changed=false;
             for(int i=0;i<e.getPointerCount();++i) {
                 int pointer=e.getPointerId(i);
                 if(pointer==pointerId){pointerTouch(e.getX(i),e.getY(i),1);continue;}
                 Control old=fingers.get(pointer),next=hit(e.getX(i),e.getY(i));
-                if(old!=null&&old.scan==STICK) {steer(old,e.getX(i));continue;}
+                if(old!=null&&old.scan==STICK) {steer(old,e.getX(i));changed=true;continue;}
                 // Menu-style buttons do not slide; pedals and arrows follow the thumb.
                 if(old!=null&&old.scan<0)continue;
                 if(next!=null&&(next.scan==STICK&&next.held>0||next.scan<0&&next.scan!=STICK))next=null;
-                if(old!=next) {release(old);fingers.put(pointer,next);hold(next);if(next!=null&&next.scan==STICK)steer(next,e.getX(i));}
+                if(old!=next) {release(old);fingers.put(pointer,next);hold(next);if(next!=null&&next.scan==STICK)steer(next,e.getX(i));changed=true;}
             }
+            if(!changed)return true;
         } else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_POINTER_UP) {
             if(id==pointerId){pointerId=-1;pointerTouch(e.getX(index),e.getY(index),2);}
             Control c=fingers.remove(id); release(c);

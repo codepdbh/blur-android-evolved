@@ -1,6 +1,6 @@
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
-@@ -7,6 +7,87 @@
+@@ -7,6 +7,92 @@
  #include "dxvk_main.h"
  
  namespace dxvk {
@@ -38,6 +38,11 @@
 +          return value == "1";
 +        return device->adapter()->deviceProperties().vendorID == 0x5143;
 +      }();
++      static bool logged = false;
++      if (!logged) {
++        logged = true;
++        Logger::warn(str::format("DXVK: render pass barrier ", enabled ? "on" : "off"));
++      }
 +      return enabled;
 +    }
 +
@@ -88,7 +93,7 @@
    
    DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
    : m_device      (device),
-@@ -1500,6 +1581,9 @@
+@@ -1500,6 +1586,9 @@
            uint32_t instanceCount,
            uint32_t firstVertex,
            uint32_t firstInstance) {
@@ -98,7 +103,7 @@
      if (this->commitGraphicsState<false, false>()) {
        m_cmd->cmdDraw(
          vertexCount, instanceCount,
-@@ -1554,6 +1638,9 @@
+@@ -1554,6 +1643,9 @@
            uint32_t firstIndex,
            uint32_t vertexOffset,
            uint32_t firstInstance) {
@@ -108,7 +113,7 @@
      if (this->commitGraphicsState<true, false>()) {
        m_cmd->cmdDrawIndexed(
          indexCount, instanceCount,
-@@ -4034,11 +4121,54 @@
+@@ -4034,11 +4126,54 @@
      }
  
      m_cmd->addStatCtr(DxvkStatCounter::CmdRenderPassCount, 1);

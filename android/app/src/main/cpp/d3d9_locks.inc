@@ -23,7 +23,10 @@ bool blockCompressed(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFM
 // (decoded) level is locked, written and unlocked at the guest's unlock, and
 // only if the guest changed the bytes: Blur relocks the levels of a track's
 // textures to read them back, which costs nothing this way.
-void recordLockTime(const char* key,std::chrono::steady_clock::time_point started);
+void recordLockTime(const char* key,std::chrono::steady_clock::time_point started,uint32_t weight=1);
+// Texture and buffer locks (~1500 a second in a race) are timed one in 16.
+uint32_t lockTimingTick=0;
+inline bool sampleLockTime(){return (++lockTimingTick&15u)==0;}
 HRESULT lockCompressed(uint32_t address,uint32_t subresource,const RECT* rect,uint32_t flags,uint32_t output){
     auto view=compressionView(address);
     if(subresource){view.level=subresource%32;view.face=subresource/32;}
@@ -262,10 +265,10 @@ void noteFeature(const char* what,uint32_t a,uint32_t b){
 }
 // Lock timing by kind of resource (logged every 10 s, the 8 costliest): which
 // locks make the native side wait for DXVK's CS thread or the GPU.
-void recordLockTime(const char* key,std::chrono::steady_clock::time_point started){
+void recordLockTime(const char* key,std::chrono::steady_clock::time_point started,uint32_t weight){
     struct LockStat{uint64_t count=0,nanos=0;};static std::map<std::string,LockStat> stats;
-    auto now=std::chrono::steady_clock::now();auto& stat=stats[key];++stat.count;
-    stat.nanos+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now-started).count());
+    auto now=std::chrono::steady_clock::now();auto& stat=stats[key];stat.count+=weight;
+    stat.nanos+=weight*uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now-started).count());
     static auto reportedAt=now;if(now-reportedAt>std::chrono::seconds(10)){reportedAt=now;
         std::vector<std::pair<uint64_t,std::string>> top;for(auto& [k,v]:stats)top.push_back({v.nanos,k});std::sort(top.rbegin(),top.rend());
         for(size_t i=0;i<top.size()&&i<8;++i)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Locks: %s x%llu %.1f ms",top[i].second.c_str(),static_cast<unsigned long long>(stats[top[i].second].count),top[i].first/1e6);
@@ -277,9 +280,9 @@ HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* 
     if(compressionView(address).texture)return lockCompressed(address,level,rect,flags,output);
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     if(!readbacks.empty()){auto started=std::chrono::steady_clock::now();resolveReadback(address,level);recordLockTime("readback resolve",started);}
-    auto lockStarted=std::chrono::steady_clock::now();
+    const bool timed=sampleLockTime();auto lockStarted=timed?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
-    {char key[96];std::snprintf(key,sizeof key,"tex %ux%u L%u fmt%u pool%u use%x fl%x%s",desc.Width,desc.Height,level,desc.Format,desc.Pool,desc.Usage,flags,rect?" rect":"");recordLockTime(key,lockStarted);}
+    if(timed){char key[96];std::snprintf(key,sizeof key,"tex %ux%u L%u fmt%u pool%u use%x fl%x%s",desc.Width,desc.Height,level,desc.Format,desc.Pool,desc.Usage,flags,rect?" rect":"");recordLockTime(key,lockStarted,16);}
     // Movie planes (Bink frame buffers are single-channel textures): which ones are locked, how.
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8)planeLocks.insert(lockKey(address,level));
     if(desc.Format==D3DFMT_A8||desc.Format==D3DFMT_L8){static unsigned logged=0;if(++logged<=24)
@@ -321,9 +324,9 @@ HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,c
     uint32_t subresource=face*32+level;if(!output||resourceLocks.count(lockKey(address,subresource)))return D3DERR_INVALIDCALL;
     if(compressionView(address).texture)return lockCompressed(address,subresource,rect,flags,output);
     auto texture=nativeObject<IDirect3DCubeTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
-    auto lockStarted=std::chrono::steady_clock::now();
+    const bool timed=sampleLockTime();auto lockStarted=timed?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     D3DLOCKED_RECT lock{};status=texture->LockRect(static_cast<D3DCUBEMAP_FACES>(face),level,&lock,rect,flags);if(FAILED(status))return status;
-    {char key[96];std::snprintf(key,sizeof key,"cube %u L%u fmt%u pool%u use%x fl%x",desc.Width,level,desc.Format,desc.Pool,desc.Usage,flags);recordLockTime(key,lockStarted);}
+    if(timed){char key[96];std::snprintf(key,sizeof key,"cube %u L%u fmt%u pool%u use%x fl%x",desc.Width,level,desc.Format,desc.Pool,desc.Usage,flags);recordLockTime(key,lockStarted,16);}
     return lockPixels(address,subresource,desc,lock,rect,flags,output);
 }
 HRESULT lockSurface(uint32_t address,uint32_t output,const RECT* rect,uint32_t flags){
@@ -354,9 +357,9 @@ template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t of
     // whole locked range, so a fresh (discarded) buffer ends up identical.
     if(entry.mirror&&!(flags&(D3DLOCK_NOOVERWRITE|D3DLOCK_READONLY|D3DLOCK_DISCARD))&&offset==0&&(!size||size==desc.Size)&&!testFlag("vb_nodiscard"))
         flags|=D3DLOCK_DISCARD;
-    auto lockStarted=std::chrono::steady_clock::now();
+    const bool timed=sampleLockTime();auto lockStarted=timed?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
-    {char key[96];std::snprintf(key,sizeof key,"%s %u pool%u use%x fl%x%s",std::is_same_v<Desc,D3DVERTEXBUFFER_DESC>?"vb":"ib",desc.Size,desc.Pool,desc.Usage,flags,size&&size<desc.Size?" part":"");recordLockTime(key,lockStarted);}
+    if(timed){char key[96];std::snprintf(key,sizeof key,"%s %u pool%u use%x fl%x%s",std::is_same_v<Desc,D3DVERTEXBUFFER_DESC>?"vb":"ib",desc.Size,desc.Pool,desc.Usage,flags,size&&size<desc.Size?" part":"");recordLockTime(key,lockStarted,16);}
     if(!size)size=desc.Size-offset;
     if(entry.mirror){
         resourceLocks.emplace(lockKey(address,0),ResourceLock{native,entry.mirror+offset,size,size,size,1,flags,{},{},true});

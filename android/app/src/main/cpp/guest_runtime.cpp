@@ -944,6 +944,10 @@ inline uint32_t indirectSlot(uint32_t va){return ((va>>2)^(va>>15))&8191u;}
 recomp_func_t lookupManualUncached(uint32_t va,bool& cacheable);
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     const uintptr_t anchor=reinterpret_cast<uintptr_t>(&recomp_lookup_manual);
+    // Imports (D3D9 methods, Win32 shims: ~15k calls a race frame) are never
+    // lifted or overridden: straight to their entry, which also records the
+    // token d3dDispatch reads. They used to miss here and in the lifted hash first.
+    if(va-0x7c000000u<0x04000000u)return recomp_lookup_import(va);
     uint64_t entry=indirectCache[indirectSlot(va)].load(std::memory_order_relaxed);
     if(uint32_t(entry>>32)==va&&va)return reinterpret_cast<recomp_func_t>(anchor+uintptr_t(intptr_t(int32_t(uint32_t(entry)))));
     bool cacheable=false;recomp_func_t fn=lookupManualUncached(va,cacheable);
