@@ -909,6 +909,31 @@ void networkConnectionActiveBinding(){
     ret(1,0);
 }
 void setGuestOnlineLogin(bool show){showOnlineLogin=show;}
+int guestGraphicalDetail=0;
+void setGuestGraphicalDetail(int detail){guestGraphicalDetail=detail>=1&&detail<=4?detail:0;}
+// The game reads its graphical detail (1-4) from %APPDATA%\Bizarre Creations\Blur\settings.xml
+// and uses 2 while the file does not exist; its options menu rewrites the file.
+// Keep every other setting the file holds, or write the game's own defaults.
+void applyGuestGraphicalDetail(){
+    if(!guestGraphicalDetail)return;
+    std::filesystem::path path;
+    try{path=gamePath("C:\\blur\\AppData\\Roaming\\Bizarre Creations\\Blur\\settings.xml");}catch(...){return;}
+    std::string text;
+    if(FILE* in=std::fopen(path.c_str(),"rb")){char buffer[4096];size_t n=std::fread(buffer,1,sizeof buffer,in);std::fclose(in);text.assign(buffer,n);}
+    const std::string key="graphical_detail=\"";auto at=text.find(key);
+    if(at!=std::string::npos){
+        auto end=text.find('"',at+key.size());if(end==std::string::npos)return;
+        if(text.compare(at+key.size(),end-at-key.size(),std::to_string(guestGraphicalDetail))==0)return;
+        text.replace(at+key.size(),end-at-key.size(),std::to_string(guestGraphicalDetail));
+    }else{
+        char buffer[400];std::snprintf(buffer,sizeof buffer,"<application_settings version=\"1\"/>\r\n<shared_graphical_settings width=\"%u\" height=\"%u\" x=\"0\" y=\"0\" multisample=\"0\" windowed=\"0\" vsync=\"0\" graphical_detail=\"%d\"/>\r\n",
+            renderWidth.load()?renderWidth.load():1280u,renderHeight.load()?renderHeight.load():720u,guestGraphicalDetail);
+        text=buffer;
+    }
+    std::error_code error;std::filesystem::create_directories(path.parent_path(),error);
+    if(FILE* out=std::fopen(path.c_str(),"wb")){std::fwrite(text.data(),1,text.size(),out);std::fclose(out);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Graphical detail %d written to the game's settings",guestGraphicalDetail);}
+}
 // Indirect calls repeat a few hundred targets: a direct-mapped cache answers them
 // before the override checks and the hash probe. Each entry packs the guest VA
 // with the function's offset from an anchor in this library, so a reader sees a
@@ -1060,6 +1085,7 @@ std::string connectGuestRuntime(const char* executable) {
         testGuestHeaps(*memory);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
         heaps=std::make_unique<GuestHeaps>(*memory);
+        applyGuestGraphicalDetail();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
         configureD3D9Bridge(memory->base(),allocate,freeD3DGuest);
 #endif

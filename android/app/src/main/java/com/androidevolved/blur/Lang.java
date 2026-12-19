@@ -242,6 +242,12 @@ final class Lang {
         add("Automático · GPU si las soporta", "Automatic · GPU if supported", "Automático · GPU se suportar");
         add("Convertir en CPU · compatibilidad", "Convert on CPU · compatibility", "Converter na CPU · compatibilidade");
         add("Detalle de texturas", "Texture detail", "Detalhe de texturas");
+        add("Calidad gráfica", "Graphics quality", "Qualidade gráfica");
+        add("La del menú de opciones del juego", "As set in the game's options menu", "A do menu de opções do jogo");
+        add("Baja · máximo rendimiento", "Low · best performance", "Baixa · máximo desempenho");
+        add("Media · la original del juego", "Medium · the game's default", "Média · a original do jogo");
+        add("Alta", "High", "Alta");
+        add("Muy alta · máxima calidad", "Very high · best quality", "Muito alta · máxima qualidade");
         add("Automático · según la memoria", "Automatic · by memory", "Automático · conforme a memória");
         add("Completo · original", "Full · original", "Completo · original");
         add("Medio · ¼ de memoria de vídeo", "Medium · ¼ of the video memory", "Médio · ¼ da memória de vídeo");

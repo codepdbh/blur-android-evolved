@@ -31,3 +31,5 @@ void setGuestResolution(unsigned width,unsigned height);
 void setGuestFrameLimit(unsigned framesPerSecond);
 /** false: NetServices.NetworkConnectionActive reports no network, so the game skips its online-account screen. */
 void setGuestOnlineLogin(bool show);
+/** The game's graphical detail (1-4) written to its settings.xml before it starts; 0 leaves the file alone. */
+void setGuestGraphicalDetail(int detail);

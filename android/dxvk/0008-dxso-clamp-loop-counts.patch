@@ -1,0 +1,23 @@
+--- a/src/dxso/dxso_compiler.cpp
++++ b/src/dxso/dxso_compiler.cpp
+@@ -2266,6 +2266,20 @@
+ 
+     m_module.setDebugName(block.b_loop.iteratorPtr, "iter");
+ 
++    // D3D9 hardware runs a loop 0-255 times. The count comes from an integer
++    // constant; a negative or huge one counted down towards 0 for 2^32 rounds
++    // and the GPU hung until the driver reset it (Adreno 610: three resets in
++    // three seconds lose the device).
++    iterationCountVar = m_module.opSMin(itType,
++      m_module.opSMax(itType, iterationCountVar, m_module.consti32(0)),
++      m_module.consti32(255));
++
++    static bool logged = false;
++    if (!logged) {
++      logged = true;
++      Logger::warn("DxsoCompiler: shaders use rep/loop; counts clamped to 0-255");
++    }
++
+     m_module.opStore(block.b_loop.iteratorPtr, iterationCountVar);
+ 
+     m_module.opBranch(block.b_loop.labelHeader);

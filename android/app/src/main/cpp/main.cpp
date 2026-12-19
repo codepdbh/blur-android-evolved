@@ -356,6 +356,7 @@ static bool compatCpuTextures=false;static unsigned compatBackBuffers=2;
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeBackBuffers(JNIEnv*,jclass,jint count){
     compatBackBuffers=unsigned(count);setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
 }
+extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeGraphicalDetail(JNIEnv*,jclass,jint detail){setGuestGraphicalDetail(int(detail));}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeTextureDetail(JNIEnv*,jclass,jint skip){setD3D9TextureDetail(skip<0?0u:unsigned(skip));}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeCpuTextures(JNIEnv*,jclass,jboolean enabled){
     compatCpuTextures=enabled==JNI_TRUE;setD3D9Compatibility(compatCpuTextures,compatBackBuffers);

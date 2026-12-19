@@ -23,7 +23,7 @@ final class GameOptions {
 
     static final String RESOLUTION = "resolution", FPS = "fps", WIDESCREEN = "widescreen", LATENCY = "latency",
             TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", GAMEPAD = "gamepad",
-            ONLINE_LOGIN = "online_login", TEXTURE_DETAIL = "texture_detail";
+            ONLINE_LOGIN = "online_login", TEXTURE_DETAIL = "texture_detail", GRAPHICS = "graphics_detail";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "auto",
@@ -46,6 +46,10 @@ final class GameOptions {
             new Option(TEXTURES, "Texturas comprimidas", "auto",
                     new String[] {"auto", "cpu"},
                     new String[] {"Automático · GPU si las soporta", "Convertir en CPU · compatibilidad"}),
+            new Option(GRAPHICS, "Calidad gráfica", "auto",
+                    new String[] {"auto", "game", "1", "2", "3", "4"},
+                    new String[] {"Automático · según el teléfono", "La del menú de opciones del juego", "Baja · máximo rendimiento",
+                            "Media · la original del juego", "Alta", "Muy alta · máxima calidad"}),
             new Option(TEXTURE_DETAIL, "Detalle de texturas", "auto",
                     new String[] {"auto", "full", "half", "quarter"},
                     new String[] {"Automático · según la memoria", "Completo · original",
@@ -96,6 +100,20 @@ final class GameOptions {
                 long total = totalMemory(context);
                 return total > 0 && total < 6L * 1024 * 1024 * 1024 ? 1 : 0;
         }
+    }
+
+    /**
+     * The game's own graphical detail (1-4, settings.xml) to apply at start, or 0 to keep what its
+     * options menu saved. Detail 1 drops the lighting prepass and the costly post effects: on the
+     * Redmi Note 8 (Adreno 610) races went from 12-13 to 15-18 FPS. Automatic picks it for weak GPUs
+     * and small memories and leaves stronger phones as the game has them.
+     */
+    static int graphicalDetail(Context context) {
+        String value = get(context, GRAPHICS);
+        if (value.equals("game")) return 0;
+        if (!value.equals("auto")) return Integer.parseInt(value);
+        long total = totalMemory(context);
+        return weakGpu() || (total > 0 && total < 9L * 1024 * 1024 * 1024 / 2) ? 1 : 0;
     }
 
     static final String ONLINE_SERVER = "online_server", DEFAULT_ONLINE_SERVER = "eahub.eu";
