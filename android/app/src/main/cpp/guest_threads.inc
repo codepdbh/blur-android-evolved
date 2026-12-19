@@ -8,7 +8,7 @@ struct GuestThread {
     std::atomic<pid_t> tid{0};
     bool started=false,done=false;
     bool timer=false;
-    std::atomic<bool> terminateRequested{false};uint32_t terminateCode=0;
+    std::atomic<bool> terminateRequested{false};bool terminationPending=false;uint32_t terminateCode=0;
 };
 struct GuestTimer {
     uint32_t id,delay,callback,parameter;bool periodic,cancelled=false,running=false,synchronous=false;
@@ -143,7 +143,9 @@ void resetEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.en
 struct GuestThreadExit{uint32_t code;};
 thread_local bool insideGuestThread=false;
 thread_local GuestThread* currentGuestThread=nullptr;
-std::atomic<bool> terminationUsed{false};   // keeps the thread-local look-up out of the hot path
+// Set while a terminated thread has yet to stop: keeps the thread-local look-up
+// out of the hot path. Both change under the machine lock.
+std::atomic<bool>& terminationUsed=attention.termination;unsigned pendingTerminations=0;
 void checkGuestThreadCancellation(){
     if(terminationUsed.load(std::memory_order_relaxed)&&currentGuestThread&&currentGuestThread->terminateRequested)
         throw GuestThreadExit{currentGuestThread->terminateCode};
@@ -154,7 +156,7 @@ void terminateThread(){
     if(!target){lastError=6;ret(0,2);return;}
     auto& thread=*target;
     if(!thread.done&&!thread.terminateRequested){
-        thread.terminateCode=arg(1);thread.terminateRequested=true;terminationUsed=true;signalGuestObject(&thread);
+        thread.terminateCode=arg(1);thread.terminateRequested=true;thread.terminationPending=true;++pendingTerminations;terminationUsed=true;signalGuestObject(&thread);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Terminating guest thread %u exit=%u",thread.id,thread.terminateCode);
     }
     checkGuestThreadCancellation(); // Self-termination never returns.
@@ -187,6 +189,7 @@ void* guestThreadEntry(void* context){
     if(!lease.owns_lock())lease.lock();
     guestTlsDetach(thread.tib);heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
     for(auto& value:mutexHandles)if(value.second->owner==thread.id){value.second->handOff();value.second->abandoned=true;}
+    if(thread.terminationPending){thread.terminationPending=false;if(!--pendingTerminations)terminationUsed=false;}
     forgetThreadTrace();thread.done=true;signalGuestObject(&thread);currentGuestThread=nullptr;machineLease=nullptr;return nullptr;
 }
 void reapGuestThreads(){

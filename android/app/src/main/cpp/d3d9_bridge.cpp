@@ -90,10 +90,11 @@ template<class T>T* nativeObject(uint32_t address){
     if(kindMatches<T>(found->second.kind))return static_cast<T*>(found->second.native);
     auto native=dynamic_cast<T*>(found->second.native);if(!native)throw std::runtime_error("D3D9 resource interface mismatch");return native;
 }
+#include "d3d9_state_filter.inc"
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
 void dropTextureMirrors(uint32_t address);   // d3d9_locks.inc
 void retireGuestObject(uint32_t address){
-    dropTextureMirrors(address);emulatedQueries.erase(address);
+    stateFilter::forgetObject(address);dropTextureMirrors(address);emulatedQueries.erase(address);
     if(address==hotDeviceAddress){hotDeviceAddress=0;hotDeviceNative=nullptr;}
     auto found=objects.find(address);if(found==objects.end())return;
     uint32_t table;std::memcpy(&table,pointer(address),4);
@@ -265,7 +266,18 @@ std::vector<D3DDISPLAYMODE> adapterModes(IDirect3D9* d3d,UINT adapter,D3DFORMAT 
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
 bool deviceResetPending=false;
-uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argumentCount);
+bool d3d9StateUnchanged(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    if(stateFilter::owner.load(std::memory_order_relaxed)!=thread||(token>>12)!=0x7e002u||args[0]!=hotDeviceAddress)return false;
+    if(!stateFilter::redundant((token&4095u)/16,args,*argumentCount))return false;
+    ++stateFilter::skipped;return true;
+}
+uint64_t d3d9TakeSkippedCalls(){auto count=stateFilter::skipped;stateFilter::skipped=0;return count;}
+uint32_t dispatchGuestD3D9(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    const uint32_t result=dispatchD3D9Method(token,args,argumentCount);
+    stateFilter::note(thread,(token-methodBase)/4096,(token&4095u)/16,args,result);return result;
+}
+uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
     auto found=objects.end();IUnknown* object=nullptr;
     if(kind==2&&method>2&&args[0]==hotDeviceAddress&&hotDeviceNative)object=hotDeviceNative;

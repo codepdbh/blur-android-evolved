@@ -544,7 +544,28 @@ template<class F> uint32_t interlocked(uint32_t target,F change){
     uint32_t* word=guestWord(target);recomp_locked_begin(target);
     uint32_t old=*word;*word=change(old);recomp_locked_end(target);return old;
 }
-void interlockedExchange(){uint32_t value=arg(1);ret(interlocked(arg(0),[&](uint32_t){return value;}),2);}
+// Blur waits for its job queue at 0x00506CB0: run a queued job, else look again
+// at once, with an InterlockedExchange as the barrier. In a race that was
+// ~50000 locked operations a frame. With nothing queued (count at edi) and jobs
+// still running (count at ebp), look here with plain loads instead. The waits
+// are short (~16 a frame, 2 ms in all): sleeping in them, to free the core for
+// the workers, made them longer on a Redmi Note 8. Back to the guest within
+// 200 us: its loop keeps its own time limit.
+std::atomic<uint64_t> jobWaitNanos{0},jobWaits{0};
+void waitForJobs(uint32_t queuedAt,uint32_t runningAt){
+#ifdef __ANDROID__
+    const uint32_t* queued=guestWord(queuedAt);const uint32_t* running=guestWord(runningAt);
+    auto pending=[&]{return !__atomic_load_n(queued,__ATOMIC_ACQUIRE)&&__atomic_load_n(running,__ATOMIC_ACQUIRE);};
+    if(!pending())return;
+    const auto started=std::chrono::steady_clock::now();std::chrono::nanoseconds waited{};
+    do{
+        for(int i=0;i<32&&pending();++i)__asm__ volatile("yield");
+        waited=std::chrono::steady_clock::now()-started;
+    }while(waited<std::chrono::microseconds(200)&&pending());
+    jobWaitNanos.fetch_add(uint64_t(waited.count()),std::memory_order_relaxed);jobWaits.fetch_add(1,std::memory_order_relaxed);
+#endif
+}
+void interlockedExchange(){if(g_cur_func==0x00506CB0u)waitForJobs(g_edi,g_ebp);uint32_t value=arg(1);ret(interlocked(arg(0),[&](uint32_t){return value;}),2);}
 void interlockedIncrement(){ret(interlocked(arg(0),[](uint32_t v){return v+1;})+1,1);}
 void interlockedDecrement(){ret(interlocked(arg(0),[](uint32_t v){return v-1;})-1,1);}
 void interlockedCompareExchange(){

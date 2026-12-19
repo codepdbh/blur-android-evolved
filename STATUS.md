@@ -1,7 +1,6 @@
 # STATUS — Blur Android Evolved
 
-Last update: 2026-11-30. Only facts backed by evidence are listed; nothing
-below claims gameplay.
+Last update: 2026-12-19. Only facts backed by evidence are listed.
 
 ## Milestones
 
@@ -11,8 +10,36 @@ below claims gameplay.
 | M1 Recompilation | in progress | 103,001 functions lifted (catalog reseeded from code immediates: 31,158 seeds), 0 lift failures, 3,050 data-decoding entries excluded, 4,411 SecuROM store chunks inlined, ~64 sites with unimplemented rare opcodes (pmuludq, fisttp, ficom, fbld...) |
 | M2 Windows host | in progress | builds and links (MSVC x86, image base 0x30000000); boots from OEP through the CRT initializers and the SecuROM-VM (real VirtualAlloc), guest static TLS per thread, worker threads, DirectInput, Bink, opens the .pak archives (root, root_streaming, shaders-speed, gamedata, boot), creates the D3D9 device, verifies the RSA signature of `gamedata.pak` and mounts it, and keeps presenting frames (145 frames in a 120 s run) until it reaches an excluded function (see blockers) |
 | M3–M5 First frame, menus, race on host | **done (host)** | 2026-12-01, threaded build, driven only by the virtual pad: front end -> Barcelona Oval -> three full laps (lap 3/3, ~97 mph, power-ups, fans) -> results screen ("Terminado 20º", "60 fans obtenidos", "Evento fallado" - the pad only holds the throttle) -> car selection (Ford Focus RS / Camaro / Defender) -> the event restarts. 15 min without a crash; 16-36 frames/s in the race |
-| M6 Android build | **title screen on the device** | 2026-12-01: on the Redmi Note 8 (Adreno 610, Vulkan 1.1) the lifted game boots, mounts its paks and renders the title screen (logo, car, city, "Press ENTER to continue") through DXVK at ~22 fps, with the launcher's touch overlay. Known: the power icon inside the title box is missing. Fixed on the way: drive-relative paths ("C:." from the CRT), overlapped/NO_BUFFERING pak reads, VirtualAlloc reserve-then-commit with 64 KB granularity, volume-texture LockBox, lifted d3dx9_42 constant-table handles (or/xor jge lifting bug), DirectSound 8, ~100 Win32 entries |
-| M7–M12 | not started | |
+| M6 Android build | **races on the device** | Redmi Note 8 (Snapdragon 665, Adreno 610): boot, menus and full races with sound; see "Race performance" |
+| M7–M12 | in progress | performance and compatibility on low and mid range phones |
+
+## Race performance (2026-12-19)
+
+Redmi Note 8, 20 cars, Barcelona, 1170x540, graphical detail 1, build without
+link-time optimization. FPS over 120-frame windows.
+
+| Change | FPS in the race |
+|---|---|
+| start of the day | 12.8–15.6 |
+| x87 stack in locals, flags on demand (patch 0017) | 15.5–18.1 |
+| DXVK reuses framebuffers: 128 target sets, clears included (DXVK 0010) | 24–29 |
+| unchanged D3D9 state skipped before the lock, cheaper import look-ups | 28.4–28.7 mean, 21–32 |
+
+What was found on the way:
+
+* The Adreno driver allocated kernel memory for every new framebuffer, ~2000
+  times a second. simpleperf shows user time only; the flag `driver_syscalls`
+  times the driver's own calls.
+* The resolution does not limit the frame rate here: 270 and 540 lines gave the
+  same. The game's main thread does (~90% of a fast core).
+* Main thread, lifted code: 24% of the samples are loads and stores of the
+  guest register file around calls. `clean_regs.py` (patch 0018) leaves out 56%
+  of the general register stores. A build with RECOMP_CHECK_CLEAN compared
+  each one left out through boot, menus and a race: no difference.
+* Sleeping in the job queue's wait instead of polling made the waits longer
+  (2.7 against 1.9 ms a frame): not used.
+
+Open: the GPU still hangs now and then in the intro (kgsl recovers).
 
 ## Environment
 

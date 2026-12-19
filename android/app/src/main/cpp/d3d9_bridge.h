@@ -18,4 +18,10 @@ void setD3D9CacheDirectory(const char* directory);
 bool d3d9RequestsSurface();
 void acknowledgeD3D9Surface(bool available);
 uint32_t createGuestD3D9(uint32_t sdk);
-uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount);
+// Both take the calling guest thread's identity (its recomp_cpu).
+uint32_t dispatchGuestD3D9(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount);
+/** A state call that sets what the device already has (d3d9_state_filter.inc): needs no lock. */
+bool d3d9StateUnchanged(const void* thread,uint32_t token,const uint32_t* args,uint32_t* argumentCount);
+uint64_t d3d9TakeSkippedCalls();
+/** A diagnostic switch from files/blur_flags. */
+bool guestTestFlag(const char* name);

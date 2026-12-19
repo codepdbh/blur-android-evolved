@@ -150,10 +150,16 @@ uint32_t resourceRva{},resourceSize{};
 std::string hostGameRoot;
 std::string guestLanguage="Spanish";
 bool guestWidescreen=true;
-std::atomic<bool> stopRequested{false};
-std::atomic<bool> guestPaused{false};
+// What checkGuestProgress looks at on every native call, side by side so that
+// one load reads all four.
+struct alignas(4) GuestAttention{std::atomic<bool> stop{false},paused{false},faulted{false},termination{false};
+    bool any()const{return __atomic_load_n(reinterpret_cast<const uint32_t*>(this),__ATOMIC_RELAXED);}};
+static_assert(sizeof(GuestAttention)==4);
+GuestAttention attention;
+std::atomic<bool>& stopRequested=attention.stop;
+std::atomic<bool>& guestPaused=attention.paused;
 std::chrono::steady_clock::time_point bootDeadline;
-std::string guestThreadFault;std::atomic<bool> guestFaulted{false};
+std::string guestThreadFault;std::atomic<bool>& guestFaulted=attention.faulted;
 void setGuestThreadFault(const char* what){if(guestThreadFault.empty())guestThreadFault=what;guestFaulted=true;}
 bool timerTestActive=false;std::vector<uint32_t> timerTestCalls;
 constexpr uint32_t timerTestAddress=0x7b000010u;
@@ -304,9 +310,11 @@ void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_p
 }
 void pollGuestNetwork();
 bool guestReceivesPending();
-// Every native call and every 65536th lifted back edge passes here: three
-// relaxed loads unless something wants this thread's attention.
-void checkGuestProgress() {
+// Every native call and every 65536th lifted back edge passes here: one
+// relaxed load unless something wants a thread's attention.
+void attendGuest();
+inline void checkGuestProgress(){if(__builtin_expect(attention.any(),0))attendGuest();}
+__attribute__((noinline)) void attendGuest() {
     checkGuestThreadCancellation();
     while(guestPaused.load(std::memory_order_relaxed)&&!stopRequested.load())yieldGuestMachine(20);
     if(stopRequested.load(std::memory_order_relaxed))throw GuestStop("Guest execution cancelled");
@@ -419,17 +427,21 @@ std::mutex d3dMutex;
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
+void reportImportCalls(unsigned frames);   // with the flag import_stats
+extern std::atomic<uint64_t> jobWaitNanos,jobWaits;   // guest_kernel.inc
 void d3dDispatch(){
-    uint32_t token=recomp_cpu->h_import;std::unique_lock<std::mutex> d3d(d3dMutex);
+    uint32_t token=recomp_cpu->h_import;
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each D3D9 call.
     const uint32_t* args=static_cast<const uint32_t*>(ptr(g_esp+4,128));uint32_t count=0;
+    if(d3d9StateUnchanged(recomp_cpu,token,args,&count)){ret(0,count);return;}
+    std::unique_lock<std::mutex> d3d(d3dMutex);
     static uint64_t bridgeCalls=0;static std::chrono::nanoseconds bridgeTime{},presentTime{};
     // Time one call in 64 (and every Present) so the statistic does not cost
     // two clock reads on each of the ~40k calls in a race frame.
     bool timed=(++bridgeCalls&63u)==0||token==0x7e002110u;
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
-    try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
+    try{result=dispatchGuestD3D9(recomp_cpu,token,args,&count);}catch(...){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
     // Sampled time per method token, for the slowest-methods line of the report.
     static std::unordered_map<uint32_t,std::pair<uint64_t,uint32_t>> methodTime;
@@ -449,8 +461,8 @@ void d3dDispatch(){
         frameBegan=std::chrono::steady_clock::now();
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
         if(++frames==120){{MachineHeld held;serviceGuestSound();}auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
-                frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame, %.0f more set nothing new",
+                frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames,double(d3d9TakeSkippedCalls())/frames);
             std::vector<std::pair<uint64_t,uint32_t>> slowest;for(auto& [method,entry]:methodTime)slowest.push_back({entry.first,method});
             std::sort(slowest.rbegin(),slowest.rend());std::string line;
             for(size_t i=0;i<slowest.size()&&i<6;++i){char item[64];std::snprintf(item,sizeof item," %08x:%.2fms",slowest[i].second,double(slowest[i].first)/1e6/frames);line+=item;}
@@ -458,13 +470,20 @@ void d3dDispatch(){
             {long rss=0,swap=0;if(FILE* status=std::fopen("/proc/self/status","r")){char row[128];while(std::fgets(row,sizeof row,status)){std::sscanf(row,"VmRSS: %ld",&rss);std::sscanf(row,"VmSwap: %ld",&swap);}std::fclose(status);}
              unsigned long majorFaults=0;{static unsigned long previous=0;unsigned long total=0;if(FILE* stat=std::fopen("/proc/self/stat","r")){char text[1024];size_t n=std::fread(text,1,sizeof text-1,stat);text[n]=0;std::fclose(stat);
                  if(const char* end=std::strrchr(text,')'))std::sscanf(end+2,"%*c %*d %*d %*d %*d %*d %*u %*lu %*lu %lu",&total);}majorFaults=total-previous;previous=total;}
-             // Where it goes: the guest address space, GPU (kgsl) mappings, everything else.
+             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Memory: rss %ld MB, swap %ld MB; DXT copies %.1f MB (file %.0f MB); %lu major faults",rss/1024,swap/1024,
+                 double(d3d9CompressedShadowBytes())/1048576.0,double(d3d9CompressedShadowFileBytes())/1048576.0,majorFaults);
+             reportImportCalls(frames);
+             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Job queue waits: %.2f ms/frame, %.0f a frame",double(jobWaitNanos.exchange(0))/1e6/frames,double(jobWaits.exchange(0))/frames);
+             // Where it goes: the guest address space, GPU (kgsl) mappings, everything else. Only on
+             // request: the kernel walks every page of the process for smaps, a hitch every 120 frames.
+             static const bool detailed=guestTestFlag("memory_report");
+             if(detailed){
              uint64_t guestLow=reinterpret_cast<uintptr_t>(memory->base()),guestHigh=guestLow+GuestMemory::size;long sums[4][2]={};int region=2;
              if(FILE* maps=std::fopen("/proc/self/smaps","r")){char row[512];while(std::fgets(row,sizeof row,maps)){unsigned long long low,high;long kb;
                  if(std::sscanf(row,"%llx-%llx",&low,&high)==2&&std::strchr(row,' ')){region=low>=guestLow&&high<=guestHigh?0:std::strstr(row,"kgsl")?1:std::strstr(row,"libblur_android.so")?3:2;continue;}
                  if(std::sscanf(row,"Rss: %ld",&kb)==1)sums[region][0]+=kb;else if(std::sscanf(row,"Swap: %ld",&kb)==1)sums[region][1]+=kb;}std::fclose(maps);}
-             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Memory: rss %ld MB, swap %ld MB; guest %ld+%ld MB, kgsl %ld+%ld MB, game code %ld MB, other %ld+%ld MB (rss+swap); DXT copies %.1f MB (file %.0f MB); %lu major faults",rss/1024,swap/1024,
-                 sums[0][0]/1024,sums[0][1]/1024,sums[1][0]/1024,sums[1][1]/1024,sums[3][0]/1024,sums[2][0]/1024,sums[2][1]/1024,double(d3d9CompressedShadowBytes())/1048576.0,double(d3d9CompressedShadowFileBytes())/1048576.0,majorFaults);}
+             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Memory detail: guest %ld+%ld MB, kgsl %ld+%ld MB, game code %ld MB, other %ld+%ld MB (rss+swap)",
+                 sums[0][0]/1024,sums[0][1]/1024,sums[1][0]/1024,sums[1][1]/1024,sums[3][0]/1024,sums[2][0]/1024,sums[2][1]/1024);}}
             frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}
     }ret(result,count);}
 #endif
@@ -942,14 +961,25 @@ void applyGuestGraphicalDetail(){
 std::atomic<uint64_t> indirectCache[8192];
 inline uint32_t indirectSlot(uint32_t va){return ((va>>2)^(va>>15))&8191u;}
 recomp_func_t lookupManualUncached(uint32_t va,bool& cacheable);
+recomp_func_t lookupManualSlow(uint32_t va);
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     const uintptr_t anchor=reinterpret_cast<uintptr_t>(&recomp_lookup_manual);
     // Imports (D3D9 methods, Win32 shims: ~15k calls a race frame) are never
     // lifted or overridden: straight to their entry, which also records the
     // token d3dDispatch reads. They used to miss here and in the lifted hash first.
-    if(va-0x7c000000u<0x04000000u)return recomp_lookup_import(va);
+    if(va-0x7c000000u<0x04000000u){
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+        if(va-0x7e001000u<0xf000u){checkGuestProgress();recomp_cpu->h_import=va;return d3dDispatch;}
+#endif
+        return recomp_lookup_import(va);
+    }
     uint64_t entry=indirectCache[indirectSlot(va)].load(std::memory_order_relaxed);
-    if(uint32_t(entry>>32)==va&&va)return reinterpret_cast<recomp_func_t>(anchor+uintptr_t(intptr_t(int32_t(uint32_t(entry)))));
+    if(__builtin_expect(uint32_t(entry>>32)==va&&va,1))return reinterpret_cast<recomp_func_t>(anchor+uintptr_t(intptr_t(int32_t(uint32_t(entry)))));
+    return lookupManualSlow(va);
+}
+// Apart, so that the answers above need no stack frame.
+__attribute__((noinline)) recomp_func_t lookupManualSlow(uint32_t va) {
+    const uintptr_t anchor=reinterpret_cast<uintptr_t>(&recomp_lookup_manual);
     bool cacheable=false;recomp_func_t fn=lookupManualUncached(va,cacheable);
     if(fn&&cacheable){
         intptr_t offset=intptr_t(reinterpret_cast<uintptr_t>(fn))-intptr_t(anchor);
@@ -1031,10 +1061,30 @@ extern "C" void dxvkAndroidDeviceLost(int status){
         setGuestThreadFault("La GPU del telefono perdio el dispositivo grafico (VK_ERROR_DEVICE_LOST)");
     });
 }
+__attribute__((noinline)) recomp_func_t lookupImportSlow(uint32_t va);
+namespace {
+// Calls of each import between two reports, for the diagnostic flag import_stats.
+std::atomic<bool> countImports{false};std::atomic<uint32_t> importCalls[8192];
+void reportImportCalls(unsigned frames){
+    static const bool wanted=countImports=guestTestFlag("import_stats");if(!wanted)return;
+    std::vector<std::pair<uint32_t,uint32_t>> top;for(uint32_t i=0;i<8192;++i)if(uint32_t n=importCalls[i].exchange(0))top.push_back({n,i});
+    std::sort(top.rbegin(),top.rend());std::string line;
+    for(size_t i=0;i<top.size()&&i<16;++i)line+=" "+(top[i].second<imports.size()?imports[top[i].second].name:"?")+"="+std::to_string(top[i].first/frames);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Imports per frame:%s",line.c_str());
+}
+}
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
+    if(__builtin_expect(!attention.any()&&va>=importBase&&!(va%16)&&!countImports.load(std::memory_order_relaxed),1)){
+        const uint32_t index=(va-importBase)/16;
+        if(index<importEntries.size())if(recomp_func_t entry=importEntries[index].load(std::memory_order_acquire)){recomp_cpu->h_import=va;return entry;}
+    }
+    return lookupImportSlow(va);
+}
+recomp_func_t lookupImportSlow(uint32_t va) {
     checkGuestProgress();
     recomp_cpu->h_import=va;
     if(va%16)return nullptr;
+    if(va>=importBase&&countImports.load(std::memory_order_relaxed))importCalls[((va-importBase)/16)&8191].fetch_add(1,std::memory_order_relaxed);
     if(va>=importBase){
         uint32_t index=(va-importBase)/16;
         if(index>=importEntries.size())return nullptr;
@@ -1061,6 +1111,12 @@ extern "C" void recomp_unimpl(uint32_t va,const char* what) {
     throw GuestStop("Instruction unsupported at "+hex(va)+": "+what);
 }
 extern "C" void recomp_dump_trace(const char*) {}
+// Builds with RECOMP_CHECK_CLEAN (arm64_guest.h): a register store that
+// tools/lift/clean_regs.py leaves out would have changed the register file.
+extern "C" void recomp_clean_broken(uint32_t from,int reg) {
+    static std::atomic<unsigned> seen{0};
+    if(seen++<40)NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"BLUR","Register %d not clean at a call or return of %08x",reg,from);
+}
 // (NFSU2 rewrites its six-resolution menu here and intercepts the selector; Speed.exe's
 // resolution menu is not mapped yet, so the game keeps its own modes and DXVK scales.)
 

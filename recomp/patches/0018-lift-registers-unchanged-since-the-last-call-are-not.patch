@@ -1,0 +1,361 @@
+From 67684885244471367813fc34fa759fe0b862f046 Mon Sep 17 00:00:00 2001
+From: codepdbh <251194930+codepdbh@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:36:55 -0400
+Subject: [PATCH] lift: registers unchanged since the last call are not stored
+ again (clean_regs.py)
+
+---
+ runtime/recomp32/recomp_types.h |  45 +++++-
+ tools/lift/clean_regs.py        | 270 ++++++++++++++++++++++++++++++++
+ 2 files changed, 313 insertions(+), 2 deletions(-)
+ create mode 100644 tools/lift/clean_regs.py
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 33bb4f1..ade5a11 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -1410,7 +1410,20 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+ } while(0)
+ 
+ /* The same two transfers when tools/lift/state_flow.py proved what they carry.
+- * `live` bits 0-3: lazy flags, 12-14: eax, ecx, edx; the rest always goes. */
++ * `live` bits 0-3: lazy flags, 12-14: eax, ecx, edx. Bits 16-19 (ebx, esi, edi,
++ * ebp) and 20-27 (xmm0-7) come from tools/lift/clean_regs.py: the register file
++ * already holds the value, leave the store out. esp always goes.
++ * RECOMP_CHECK_CLEAN compares there instead, and reports a difference. */
++#ifdef RECOMP_CHECK_CLEAN
++void recomp_clean_broken(uint32_t from, int reg);
++#define RECOMP_SAME(id, same) do { if (!(same)) recomp_clean_broken(RECOMP_SELF, (id)); } while (0)
++#else
++#define RECOMP_SAME(id, same) ((void)0)
++#endif
++#define RECOMP_XMM_PUT(live, n) ({ \
++    if (!((live) & (1u << (20 + (n))))) g_xmm[n] = l_xmm[n]; \
++    else RECOMP_SAME(20 + (n), g_xmm[n].u64[0] == l_xmm[n].u64[0] && g_xmm[n].u64[1] == l_xmm[n].u64[1]); })
++#define RECOMP_XMM_OUTM(live) ((void)0)
+ #ifdef RECOMP_LOCAL_REGS
+ #define RECOMP_STATE_OUT(live) do { \
+     if ((live) & 1) g_flag_k = _flag_k; \
+@@ -1420,7 +1433,12 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     if ((live) & 0x1000) g_eax = l_eax; \
+     if ((live) & 0x2000) g_ecx = l_ecx; \
+     if ((live) & 0x4000) g_edx = l_edx; \
+-    g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp, RECOMP_XMM_OUT(); \
++    g_esp = l_esp; \
++    if (!((live) & 0x10000)) g_ebx = l_ebx; else RECOMP_SAME(16, g_ebx == l_ebx); \
++    if (!((live) & 0x20000)) g_esi = l_esi; else RECOMP_SAME(17, g_esi == l_esi); \
++    if (!((live) & 0x40000)) g_edi = l_edi; else RECOMP_SAME(18, g_edi == l_edi); \
++    if (!((live) & 0x80000)) g_ebp = l_ebp; else RECOMP_SAME(19, g_ebp == l_ebp); \
++    RECOMP_XMM_OUTM(live); \
+ } while (0)
+ #else
+ #define RECOMP_STATE_OUT(live) RECOMP_FLAGS_OUT()
+@@ -1459,6 +1477,29 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+         eax = 0; \
+     } \
+ } while(0)
++/* The same, with the registers clean_regs.py found unchanged left out. */
++#define RECOMP_ICALLM(target_va, live) do { \
++    uint32_t _va = (uint32_t)(target_va); \
++    RECOMP_ICALL_RECORD(_va); \
++    recomp_func_t _fn = recomp_lookup_manual(_va); \
++    if (!_fn) _fn = recomp_lookup(_va); \
++    if (!_fn) _fn = recomp_lookup_import(_va); \
++    if (_fn) { \
++        uint32_t _caller = RECOMP_SELF; \
++        PUSH32(esp, RECOMP_RETADDR); \
++        RECOMP_STATE_OUT(live); \
++        _fn(); \
++        RECOMP_REGS_IN(); \
++        g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
++    } else { \
++        /* Nothing was pushed on this path, so there is nothing to pop: an \
++         * `esp += 4` here shifted the caller's stack by one slot per miss. \
++         * (Nocturne's CRT init runner lost its saved registers that way and \
++         * skipped ~90 static constructors after its first unlifted entry.) */ \
++        RECOMP_MISS("ICALL", _va); \
++        eax = 0; \
++    } \
++} while(0)
+ 
+ /* Indirect tail call (jmp through dispatch) */
+ #define RECOMP_ITAIL(target_va) do { \
+diff --git a/tools/lift/clean_regs.py b/tools/lift/clean_regs.py
+new file mode 100644
+index 0000000..7053e00
+--- /dev/null
++++ b/tools/lift/clean_regs.py
+@@ -0,0 +1,270 @@
++#!/usr/bin/env python3
++"""Store a guest register at a call or return only if it changed since the last sync.
++
++    clean_regs.py [--dry] <file.c | directory> ...     rewrite generated files in place
++
++Under RECOMP_LOCAL_REGS a function copies the register file to locals, and
++every call and `ret` writes all of it back. The compiler cannot drop the store
++of a register that still holds what was loaded: a guest store in between may,
++for all it knows, have hit the register file. This pass runs after
++state_flow.py (it edits its masks) and proves it per function: a register is
++clean where every path since the last sync (function entry, or the return of a
++call, after which the locals are reloaded) leaves it unassigned, so the
++register file already has its value.
++
++    RECOMP_CALLM(sub_X, live)   live gains skip bits (or loses its eax-edx bits)
++    RECOMP_RETURNM(live)        the same
++    RECOMP_ICALL(target)        -> RECOMP_ICALLM(target, live)
++
++Skip bits: 16 ebx, 17 esi, 18 edi, 19 ebp, 20-27 xmm0-7. esp and the flags
++keep their rules. Other exits (tail jumps, yields, hooks) store everything.
++Building with RECOMP_CHECK_CLEAN makes every skipped store compare instead.
++"""
++import os
++import re
++import sys
++from multiprocessing import Pool
++
++GPRS = ('eax', 'ecx', 'edx', 'ebx', 'esi', 'edi', 'ebp')
++BIT = {r: 1 << i for i, r in enumerate(GPRS)}
++XMM = 7                                           # xmm n is bit 7 + n
++ALL = (1 << 15) - 1
++READS = frozenset('''wrm32S wrm32O wrm32 wrm64S wrm64O wrm64 wrv128S wrv128O wrv128 MEM32O MEM32 MEM32S MEM8O MEM8 MEM8S
++MEM16O MEM16 MEM16S MEM64O MEM64 PUSH32 LO8 LO16 HI8 ADDRO ADDR rdmf32O rdm32O rdmf32 rdm64O rdm64 rdv128O rdv128 rdmf64O
++rdmf64 rdm32 BSWAP32 recomp_xchg32 recomp_xchg16 recomp_xchg8 MEMSET32 MEMSET16 MEMSET8 v128_q'''.split())
++
++_START = re.compile(r'^void sub_([0-9A-F]+)\(void\) \{$')
++_COMMENT = re.compile(r'/\*.*?\*/')
++_LABEL = re.compile(r'^(L_\w+):')
++_GOTO = re.compile(r'\bgoto (L_\w+)')
++_REG = r'(?:l_xmm\[[0-7]\](?:\.\w+\[\d\])?|\b(?:eax|ecx|edx|ebx|esi|edi|ebp)\b)'
++_ANY = re.compile(r'\bl_xmm\[([0-7])\]|\b(eax|ecx|edx|ebx|esi|edi|ebp)\b|\b(l_xmm|g_xmm)\b(?!\[[0-7]\])')
++_WRITE = re.compile(r'(' + _REG + r')\s*(?:=(?!=)|[-+*/%&|^]=|<<=|>>=|\+\+|--)|(?:\+\+|--|(?<![&\w\)\]] )&\s*)(' + _REG + r')')
++_SETTER = re.compile(r'\b(?:SET_LO8|SET_HI8|SET_LO16)\(\s*(' + _REG + r')|\bPOP(?:16|32)\(\s*\w+\s*,\s*(' + _REG + r')')
++_ARGUMENT = re.compile(r'\b([A-Za-z_]\w*)\(')
++_SYNC = re.compile(r'\b(?:RECOMP_(?!FLAGS|X87|PF\b|BACKEDGE)\w+|POPAD|CPUID|g_xmm|g_eax|g_ecx|g_edx|g_ebx|g_esi|g_edi|g_ebp)\b')
++_CALL = re.compile(r'^RECOMP_CALLM\((sub_[0-9A-F]+), (0x[0-9a-f]+)\);$')
++_ICALL = re.compile(r'^RECOMP_ICALL\((.*)\);$')
++_RET = re.compile(r'^(?:esp \+= [0-9A-Fa-fxu]+; )?RECOMP_RETURNM\((0x[0-9a-f]+)\);$')
++_PURE = re.compile(r'^(?:if|for|while|switch|do|return|sizeof)$|^CMP_|^TEST_|^FK_|^recomp_(?!locked)|^_|^(?:fabs|sqrt|sqrtf|memcpy|memset|memmove|isnan|rint|nearbyint|lrint|floor|ceil)')
++
++
++def bit(name):
++    return 1 << (XMM + int(name[6])) if name.startswith('l_xmm') else BIT[name]
++
++
++def named(text):
++    """Every register a text names."""
++    u = 0
++    for x, g, odd in _ANY.findall(text):
++        u |= 0xFF << XMM if odd else 1 << (XMM + int(x)) if x else BIT[g]
++    return u
++
++
++def writes(code):
++    """Registers the statement may assign."""
++    w = 0
++    for a, b in _WRITE.findall(code):
++        w |= bit(a or b)
++    for a, b in _SETTER.findall(code):
++        w |= bit(a or b)
++    # A macro or function not known to only read gets to change what it is given.
++    for m in _ARGUMENT.finditer(code):
++        name = m.group(1)
++        if name in READS or name.startswith(('SET_', 'POP')) or _PURE.match(name):
++            continue
++        depth, k = 1, m.end()
++        while k < len(code) and depth:
++            depth += (code[k] == '(') - (code[k] == ')')
++            k += 1
++        w |= named(code[m.end():k])
++    return w
++
++
++def function(lines):
++    """Edits a function's lines (after its opening one) in place; returns counts."""
++    blocks, succ, labels, sites = [0], [[]], {}, []
++    ops = [[]]                                    # per block: ('w', bits) | ('s', site) | ('x',)
++    live, i, n = True, 0, len(lines)
++
++    def block(fall):
++        ops.append([])
++        succ.append([])
++        if fall:
++            succ[-2].append(len(ops) - 1)
++
++    while i < n:
++        j, depth, parts = i, 0, []
++        while True:
++            c = _COMMENT.sub('', lines[j])
++            parts.append(c)
++            depth += c.count('{') - c.count('}')
++            j += 1
++            if depth <= 0 or j >= n:
++                break
++        here, i = i, j
++        code = '\n'.join(parts).strip()
++        if not code or code[0] == '#' or code.startswith(('RECOMP_REGS_LOCALS', 'RECOMP_XMM_LOCALS', 'RECOMP_ENTER(')):
++            continue
++        m = _LABEL.match(code)
++        if m:
++            block(live)
++            labels[m.group(1)] = len(ops) - 1
++            live = True
++            continue
++        if j == here + 1:
++            kind = 'c' if _CALL.match(code) else 'i' if _ICALL.match(code) else 'r' if _RET.match(code) else ''
++            if kind:
++                ops[-1].append(('s', len(sites)))
++                sites.append((here, kind))
++                if kind == 'r':
++                    block(False)
++                    live = False
++                continue
++        targets = _GOTO.findall(code)
++        sync = _SYNC.search(code)
++        if sync and 'RECOMP_RETURN' in code and not targets:
++            # A tail jump or a full return: stores everything and leaves.
++            if code.startswith('if'):
++                ops[-1].append(('w', writes(code[:sync.start()])))
++            else:
++                block(False)
++                live = False
++            continue
++        ops[-1].append(('w', ALL if sync else writes(code)))
++        if targets:
++            succ[-1] += targets
++            always = re.fullmatch(r'goto L_\w+;', code)
++            block(not always)
++            live = not always
++    unknown = [s for b in succ for s in b if isinstance(s, str) and s not in labels]
++    if unknown:
++        raise ValueError(f'jump to an unknown label {unknown[0]}')
++    succ = [[labels[s] if isinstance(s, str) else s for s in b] for b in succ]
++
++    # Forward, optimistic: dirty registers at block entry grow to a fixed point.
++    dirty = [0] * len(ops)
++    reached = [False] * len(ops)
++    reached[0] = True
++    work, at = [0], {}
++
++    def run(b, d, final):
++        for o in ops[b]:
++            if o[0] == 'w':
++                d |= o[1]
++            else:
++                if final:
++                    at[o[1]] = d
++                d = 0
++        return d
++
++    while work:
++        b = work.pop()
++        out = run(b, dirty[b], False)
++        for s in succ[b]:
++            if not reached[s] or out & ~dirty[s]:
++                dirty[s] |= out
++                reached[s] = True
++                work.append(s)
++    for b in range(len(ops)):
++        if reached[b]:
++            run(b, dirty[b], True)
++    count = [0, 0, 0, 0]                          # sites, gpr stores before, after, xmm skipped
++    used = set(int(x) for x in re.findall(r'\bl_xmm\[([0-7])\]', '\n'.join(lines)))
++    for k, (line, kind) in enumerate(sites):
++        d = at.get(k, ALL)
++        skip = sum(1 << (13 + g) for g in range(3, 7) if not d >> g & 1)
++        skip |= sum(1 << (20 + x) for x in used if not d >> (XMM + x) & 1)
++        s = lines[line]
++        if kind == 'i':
++            mask = 0x7FFF & ~sum(1 << (12 + g) for g in range(3) if not d >> g & 1) | skip
++            new = re.sub(r'RECOMP_ICALL\((.*)\);( /\*.*)?$', lambda m: f'RECOMP_ICALLM({m.group(1)}, {mask:#x});{m.group(2) or ""}', s.rstrip('\r'), count=1)
++            old = 0x7FFF
++        else:
++            m = re.search(r'(RECOMP_(?:CALLM\(sub_[0-9A-F]+, |RETURNM\())(0x[0-9a-f]+)\)', s)
++            old = int(m.group(2), 16)
++            if old >> 16:
++                raise ValueError('already rewritten')
++            mask = old & ~sum(1 << (12 + g) for g in range(3) if not d >> g & 1) | skip
++            new = s[:m.start()] + f'{m.group(1)}{mask:#x})' + s[m.end():]
++        count[0] += 1
++        count[1] += 4 + bin(old >> 12 & 7).count('1')
++        count[2] += 4 - bin(mask >> 16 & 15).count('1') + bin(mask >> 12 & 7).count('1')
++        count[3] += bin(mask >> 20 & 255).count('1')
++        lines[line] = new
++    return count
++
++
++_OUT = re.compile(r'^#define RECOMP_XMM_OUT\(\) \((.*)\)$')
++
++
++def rewrite(path, dry):
++    with open(path, encoding='utf-8', newline='') as fh:
++        lines = fh.read().split('\n')
++    if any('RECOMP_ICALLM(' in l or l.startswith('#define RECOMP_XMM_OUTM') for l in lines):
++        raise SystemExit(f'{path}: already rewritten')
++    total = [0, 0, 0, 0]
++    out, k = [], 0
++    while k < len(lines):
++        l = lines[k]
++        if _START.match(l):
++            e = k + 1
++            while lines[e] != '}':
++                e += 1
++            body = lines[k + 1:e]
++            try:
++                c = function(body)
++            except ValueError as error:
++                raise SystemExit(f'{path}: {l}: {error}')
++            total = [a + b for a, b in zip(total, c)]
++            out.append(l)
++            out += body
++            k = e
++            continue
++        m = _OUT.match(l)
++        if l == '#undef RECOMP_XMM_OUT':
++            out.append('#undef RECOMP_XMM_OUTM')
++        out.append(l)
++        if m:
++            parts = re.findall(r'g_xmm\[(\d)\] = l_xmm\[\d\]', m.group(1))
++            out.append('#define RECOMP_XMM_OUTM(m) ' + (f'({", ".join(f"RECOMP_XMM_PUT(m, {p})" for p in parts)})' if parts else '((void)0)'))
++        k += 1
++    if not dry:
++        with open(path, 'w', encoding='utf-8', newline='') as fh:
++            fh.write('\n'.join(out))
++    return total
++
++
++def _selftest():
++    def masks(text):
++        ls = text.split('\n')
++        function(ls)
++        return [int(x, 16) for x in re.findall(r'(0x[0-9a-f]+)\)', '\n'.join(ls)) if int(x, 16) > 15]
++    skip = {'ebx': 1 << 16, 'esi': 1 << 17, 'edi': 1 << 18, 'ebp': 1 << 19}
++    a = masks('    esi = eax;\n    RECOMP_CALLM(sub_00401000, 0x7ff0);\n    RECOMP_CALLM(sub_00401000, 0x7ff0);\n    edi++;\n    esp += 4; RECOMP_RETURNM(0x1ff0);')
++    assert not a[0] & skip['esi'] and a[0] & skip['ebx'] and not a[0] & 0x7000
++    assert a[1] & skip['esi'] and not a[2] & skip['edi'] and a[2] & skip['ebp'], [hex(x) for x in a]
++    # one path dirty, a loop, a setter, a pop, a lane write
++    a = masks('    if (CMP_EQ(_flag_a, _flag_b)) goto L_1;\n    ebx = 1;\nL_1:\n    RECOMP_ICALL(MEM32(eax));')
++    assert not a[0] & skip['ebx'] and a[0] & skip['esi']
++    a = masks('L_1:\n    RECOMP_CALLM(sub_00401000, 0x7ff0);\n    SET_LO8(ebx, 1);\n    POP32(esp, edi);\n    if (TEST_Z(eax, eax)) goto L_1;\n    esp += 4; RECOMP_RETURNM(0x1ff0);')
++    assert not a[0] & (skip['ebx'] | skip['edi']) and a[0] & skip['esi']
++    a = masks('    l_xmm[2].f32[0] = l_xmm[3].f32[0];\n    RECOMP_CALLM(sub_00401000, 0x7ff0);')
++    assert not a[0] >> 22 & 1 and a[0] >> 23 & 1
++    a = masks('    { uint32_t _t = eax; eax = ecx; ecx = _t; }\n    if (ebx == esi) goto L_2;\nL_2:\n    RECOMP_CALLM(sub_00401000, 0x7ff0);')
++    assert a[0] & 0x7000 == 0x3000 and a[0] & skip['ebx']
++
++
++def _job(a):
++    return rewrite(*a)
++
++
++if __name__ == '__main__':
++    _selftest()
++    args = [a for a in sys.argv[1:] if a != '--dry']
++    files = [os.path.join(p, f) for p in args if os.path.isdir(p) for f in sorted(os.listdir(p)) if re.search(r'recomp_\d+\.c$', f)] + [p for p in args if os.path.isfile(p)]
++    total = [0, 0, 0, 0]
++    with Pool(4) as pool:
++        for c in pool.imap_unordered(_job, [(f, '--dry' in sys.argv) for f in files]):
++            total = [a + b for a, b in zip(total, c)]
++    print(f'clean_regs: {len(files)} files, {total[0]} calls and returns: {total[1]} -> {total[2]} general register stores, {total[3]} SSE register stores left out')
+-- 
+2.54.0.windows.1
+
