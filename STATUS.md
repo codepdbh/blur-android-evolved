@@ -16,7 +16,7 @@ Last update: 2026-12-19. Only facts backed by evidence are listed.
 ## Race performance (2026-12-19)
 
 Redmi Note 8, 20 cars, Barcelona, 1170x540, graphical detail 1, build without
-link-time optimization. FPS over 120-frame windows.
+link-time optimization except in the last row. FPS over 120-frame windows.
 
 | Change | FPS in the race |
 |---|---|
@@ -24,6 +24,7 @@ link-time optimization. FPS over 120-frame windows.
 | x87 stack in locals, flags on demand (patch 0017) | 15.5–18.1 |
 | DXVK reuses framebuffers: 128 target sets, clears included (DXVK 0010) | 24–29 |
 | unchanged D3D9 state skipped before the lock, cheaper import look-ups | 28.4–28.7 mean, 21–32 |
+| ThinLTO build (`-PguestLto=ON`), render pass wait names the attachments (DXVK 0013) | 30.8–30.9 mean, 26–35 |
 
 What was found on the way:
 
@@ -38,14 +39,19 @@ What was found on the way:
   each one left out through boot, menus and a race: no difference.
 * Sleeping in the job queue's wait instead of polling made the waits longer
   (2.7 against 1.9 ms a frame): not used.
+* The GPU hung in some cold starts, ~2 s into the intro, and once at the start
+  of a race; the lost device closed the game. The status kgsl logs (00E305E5)
+  has the rasterizer, LRZ and depth/colour blocks busy and the shader cores
+  idle. 120 cold starts, 40 of each kind interleaved, hangs counted in the
+  kernel log: 5 with a wait after each render pass that names no accesses, 1
+  without a wait, 0 when the wait names the colour and depth accesses. That
+  last one is the default on Adreno (DXVK 0013; 59 starts without a hang in
+  total). Same APK, two races each: 30.8 and 30.9 FPS against 29.1 and 30.0
+  with the old wait (flag `rp_wait_only`). Why it hangs is not proven, and
+  only the start-up has been tested this often, not the races.
 
 Open:
 
-* The GPU still hangs: 2 of 20 cold starts on the Redmi Note 8 lost the device
-  ~2 s into the intro, which closes the game; once at the start of a race. The
-  status kgsl logs (00E305E5) has the rasterizer, LRZ and depth/colour blocks
-  busy and the shader cores idle. Two candidate fixes are off by default and
-  being compared: the flags `rp_access` and `depth_pass_clear` (DXVK 0012).
 * In some races the loose plants on the track are drawn bright orange. Their
   colour comes from a light probe the game sets per plant (`g_SHNode`, vertex
   constants c37-c39). Not captured yet; the flag `draw_dump` records a frame's

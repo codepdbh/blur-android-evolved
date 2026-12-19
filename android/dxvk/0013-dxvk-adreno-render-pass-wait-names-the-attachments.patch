@@ -1,0 +1,28 @@
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -31,17 +31,19 @@
+     // Without that wait the Adreno 610 (Redmi Note 8) hung now and then
+     // ("GPU hang detected" in kgsl): a third of the game sessions, at any
+     // point from the intro movies to a race, each hang a frozen frame and
+-    // three in three seconds a lost device. With it: 14 sessions, no hang,
+-    // same frame rate. The hazard it covers is not identified.
+-    // DXVK_ANDROID_RP_BARRIER=0/1 forces it off/on on any GPU.
+-    // 2: the wait also names the attachment accesses, so that the driver flushes
+-    // its colour and depth caches (and the LRZ buffer) and not only waits.
++    // three in three seconds a lost device. The hazard is not identified.
++    // DXVK_ANDROID_RP_BARRIER=0/1/2 forces a mode on any GPU. Cold starts that
++    // hung on that phone, 40 of each mode interleaved:
++    // 0: no wait, 1 of 40.
++    // 1: an execution dependency only, 5 of 40.
++    // 2: the wait also names the attachment accesses, so that the driver may
++    //    flush its colour and depth caches, 0 of 40. The default on Adreno.
+     int renderPassBarrier(const DxvkDevice* device) {
+       static const int enabled = [device] {
+         std::string value = env::getEnvVar("DXVK_ANDROID_RP_BARRIER");
+         if (value == "0" || value == "1" || value == "2")
+           return value[0] - '0';
+-        return device->adapter()->deviceProperties().vendorID == 0x5143 ? 1 : 0;
++        return device->adapter()->deviceProperties().vendorID == 0x5143 ? 2 : 0;
+       }();
+       static bool logged = false;
+       if (!logged) {

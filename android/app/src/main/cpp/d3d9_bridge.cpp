@@ -370,7 +370,7 @@ uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argume
             // surface callbacks reach the swap chain from the UI thread. MULTITHREADED makes
             // DXVK lock every entry point itself as well (an uncontended mutex per call).
             if(testFlag("gpu_markers"))setenv("DXVK_ANDROID_MARKERS","1",1);
-            if(testFlag("rp_access"))setenv("DXVK_ANDROID_RP_BARRIER","2",1);
+            if(testFlag("rp_wait_only"))setenv("DXVK_ANDROID_RP_BARRIER","1",1);
             if(testFlag("depth_pass_clear"))setenv("DXVK_ANDROID_DEPTH_PASS_CLEAR","1",1);
             if(testFlag("no_rp_barrier"))setenv("DXVK_ANDROID_RP_BARRIER","0",1);   // A/B of the Adreno render pass wait   // DXVK breadcrumbs: which render pass hung the GPU
             HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4]|D3DCREATE_MULTITHREADED,&parameters,&device);
