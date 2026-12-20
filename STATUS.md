@@ -25,6 +25,7 @@ link-time optimization except in the last row. FPS over 120-frame windows.
 | DXVK reuses framebuffers: 128 target sets, clears included (DXVK 0010) | 24–29 |
 | unchanged D3D9 state skipped before the lock, cheaper import look-ups | 28.4–28.7 mean, 21–32 |
 | ThinLTO build (`-PguestLto=ON`), render pass wait names the attachments (DXVK 0013) | 30.8–30.9 mean, 26–35 |
+| profile guided build of the lifted code (`-PguestPgo=`), six interleaved races each | 31.0 mean (30.2 without), lowest 26.0 (24.2) |
 
 What was found on the way:
 
@@ -66,6 +67,19 @@ What was found on the way:
   150 clean starts reported for them covered only the first ~8 s of a start;
   later starts with both did hang. Not the cause: LRZ, render target memory,
   the stencil clear, GPU warm-up.
+
+* Slow moments in a race: over 222 FPS reports the frame time follows the waits
+  for the game's job threads (correlation 0.92), not the draw calls (0.09). A
+  profile split into slow and fast reports shows every thread a little dearer and
+  no single function. Six busy threads share four fast cores; the game's sound
+  thread alone takes about two thirds of one.
+* Profile guided build: `-PguestLto=ON -PguestPgo=generate` counts in the
+  functions of `symbol_order.txt`; in a race, creating files/pgo_now writes
+  files/guest.profraw, which `llvm-profdata merge` turns into the
+  `android/profiles/guest.profdata` kept here. Build with
+  `-PguestPgo=<absolute path to it>`. A full build takes ~30 minutes.
+* The phone's heat costs about 1 FPS: both builds lost it between 27 and 38 C
+  (battery) over twelve races in a row.
 
 Open:
 

@@ -117,6 +117,22 @@ endif()
 if(NFS_GUEST_LTO)
     target_compile_options(nfs_guest PRIVATE -flto=thin)
 endif()
+# Profile guided optimization of the lifted code. NFS_GUEST_PGO=generate builds
+# a library that counts, only in the functions of symbol_order.txt (the rest of
+# the 520 MB would carry counters for nothing), and writes files/guest.profraw
+# when files/pgo_now appears; a path to a merged .profdata uses it.
+set(NFS_GUEST_PGO "" CACHE STRING "Empty, generate, or a .profdata file")
+if(NFS_GUEST_PGO STREQUAL "generate")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/symbol_order.txt" hot_functions REGEX "^[a-z0-9]*_?sub_")
+    list(TRANSFORM hot_functions PREPEND "function:")
+    list(TRANSFORM hot_functions APPEND "=allow")
+    list(JOIN hot_functions "\n" hot_functions)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pgo_functions.txt" "[llvm]\n${hot_functions}\ndefault:skip\n")
+    target_compile_options(nfs_guest PRIVATE -fprofile-generate "-fprofile-list=${CMAKE_CURRENT_BINARY_DIR}/pgo_functions.txt")
+elseif(NFS_GUEST_PGO)
+    target_compile_options(nfs_guest PRIVATE "-fprofile-use=${NFS_GUEST_PGO}")
+    set_property(SOURCE ${ANDROID_GEN_SOURCES} APPEND PROPERTY OBJECT_DEPENDS "${NFS_GUEST_PGO}")
+endif()
 # Custom Vulkan drivers (Turnip, ...) imported in the launcher, as in the MW/Carbon ports.
 # libadrenotools is pinned in third_party/ (BSD-2-Clause); no driver is bundled.
 if(NFS_CUSTOM_DRIVERS)
@@ -145,6 +161,10 @@ target_link_options(blur_android PRIVATE "-Wl,-Bsymbolic-functions")
 target_link_options(blur_android PRIVATE "-Wl,--symbol-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/symbol_order.txt" "-Wl,--no-warn-symbol-ordering")
 set_property(TARGET blur_android APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/symbol_order.txt")
 target_link_libraries(blur_android PRIVATE native_app_glue android log vulkan dxvk_android aaudio dl)
+if(NFS_GUEST_PGO STREQUAL "generate")
+    target_compile_definitions(blur_android PRIVATE BLUR_PGO_GENERATE)
+    target_link_options(blur_android PRIVATE -fprofile-generate)
+endif()
 if(NFS_GUEST_LTO)
     target_link_options(blur_android PRIVATE -flto=thin "-Wl,--thinlto-jobs=4"
         "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")

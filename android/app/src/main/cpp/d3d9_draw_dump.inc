@@ -65,7 +65,20 @@ void present(){
     if(::access(trigger.c_str(),F_OK)||std::remove(trigger.c_str()))return;
     written.clear();draws=wrong=0;output=std::fopen((folder+("draws_"+std::to_string(files)+".bin")).c_str(),"wb");
 }
+#ifdef BLUR_PGO_GENERATE
+// Counting build (NFS_GUEST_PGO=generate): files/pgo_now writes what was counted so far to files/guest.profraw.
+extern "C" void __llvm_profile_set_filename(const char* name);extern "C" int __llvm_profile_write_file(void);
+void profile(){
+    static unsigned frames=0;if(++frames%64)return;const std::string trigger=std::string(folder)+"pgo_now";
+    if(::access(trigger.c_str(),F_OK)||std::remove(trigger.c_str()))return;
+    static const std::string path=std::string(folder)+"guest.profraw";__llvm_profile_set_filename(path.c_str());
+    const int failed=__llvm_profile_write_file();NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Guest profile written: %d",failed);
+}
+#endif
 void before(uint32_t kind,uint32_t method,const uint32_t* args){
+#ifdef BLUR_PGO_GENERATE
+    if((kind==2&&method==17)||(kind==13&&method==3))profile();
+#endif
     static const bool wanted=testFlag("draw_dump");if(!wanted)return;
     if((kind==2&&method==17)||(kind==13&&method==3))return present();
     if(output&&kind==2&&(method==81||method==82)&&hotDeviceNative)draw(static_cast<IDirect3DDevice9*>(hotDeviceNative),method,args);
