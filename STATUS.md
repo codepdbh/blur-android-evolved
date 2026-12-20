@@ -39,27 +39,41 @@ What was found on the way:
   each one left out through boot, menus and a race: no difference.
 * Sleeping in the job queue's wait instead of polling made the waits longer
   (2.7 against 1.9 ms a frame): not used.
-* The GPU hung in about 8% of the cold starts (13 of 167 with the old render pass
-  wait), ~2 s into the intro; the lost device closed the game. A process either
-  never hung or hung four times in a row within 0.1 s, on the first frames of
-  the first movie. The game's commands were the same in a start that hung and in
-  good ones (flag `first_draws`). Own memory for the render targets, clearing
-  the stencil with the depth, and warming up the GPU first did not prevent it.
-  The one hang with GPU breadcrumbs stopped at the movie's full screen quad,
-  drawn with the depth test on. Now that quad is drawn without the depth buffer
-  (flag `movie_depth` goes back) and the render pass wait names the attachment
-  accesses (DXVK 0013, flag `rp_wait_only` goes back): 150 cold starts, no hang
-  in the kernel log. The intro looks the same; two races gave 31.3 and 30.7 FPS.
-  Why the GPU stops at that draw is not known.
+* GPU hangs ("GPU hang detected" in the kernel log, VK_ERROR_DEVICE_LOST in the
+  game) came from compiling pipelines on several threads. The state cache uses
+  five as the game starts, and with the 2020 Adreno driver one pipeline now and
+  then comes out so that the GPU hangs nearly every time it is drawn, for as
+  long as the process lives. Evidence:
+  - A hung submission hung again when the same commands were submitted 100 ms
+    later, and one process hung 13 times, nearly always at the same draw.
+  - Interleaved cold starts: one thread at a time 0 of 100 hung, in parallel 9 of
+    80. Eight race starts and four measured races more: none.
+  - In the two processes that lived past their second hang, compiling every
+    pipeline anew ended the hangs.
+  DXVK 0014 compiles one pipeline at a time on Adreno (flag `parallel_pipes`
+  goes back). Loading takes the same: 17.5 s to the title either way.
+* If the GPU hangs all the same, DXVK 0014 notices (kgsl skips the submission and
+  signals its fence, so an event at its end stays unset), pauses before the
+  kernel's limit of three hangs in three seconds, compiles the pipelines anew
+  and runs the skipped commands again. It does not always save the game: several
+  hung submissions can already be queued. Flags `hang_log_only`,
+  `hang_pause_only`, `no_hang_rebuild`; `gpu_markers` logs the pass and its draws.
+* Two earlier measures stay, though 20 starts and two races without them were
+  fine too (30.4 against 30.0 FPS): the movies' full screen quad without the
+  depth buffer (flag `movie_depth`) and the render pass wait that names the
+  attachment accesses (DXVK 0013, flags `rp_wait_only`, `no_rp_barrier`). The
+  150 clean starts reported for them covered only the first ~8 s of a start;
+  later starts with both did hang. Not the cause: LRZ, render target memory,
+  the stencil clear, GPU warm-up.
 
 Open:
 
-* One device loss happened at the start of a race, not in a movie. The change
-  above does not touch that draw; race starts are still being repeated.
 * In some races the loose plants on the track are drawn bright orange. Their
   colour comes from a light probe the game sets per plant (`g_SHNode`, vertex
   constants c37-c39). Not captured yet; the flag `draw_dump` records a frame's
   draws for that. In the good races dumped, the state filter matched the device.
+  A badly compiled pipeline (above) would explain it, but that is not shown: ten
+  race starts watched on screen had no orange, two of them before DXVK 0014.
 
 ## Environment
 

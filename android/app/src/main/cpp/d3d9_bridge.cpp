@@ -371,6 +371,10 @@ uint32_t dispatchD3D9Method(uint32_t token,const uint32_t* args,uint32_t* argume
             // surface callbacks reach the swap chain from the UI thread. MULTITHREADED makes
             // DXVK lock every entry point itself as well (an uncontended mutex per call).
             if(testFlag("gpu_markers"))setenv("DXVK_ANDROID_MARKERS","1",1);
+            if(testFlag("hang_log_only"))setenv("DXVK_ANDROID_HANGS","1",1);   // A/B of what follows a GPU hang
+            if(testFlag("hang_pause_only"))setenv("DXVK_ANDROID_HANGS","2",1);
+            if(testFlag("parallel_pipes"))setenv("DXVK_ANDROID_SERIAL_PIPES","0",1);
+            if(testFlag("no_hang_rebuild"))setenv("DXVK_ANDROID_HANG_REBUILD","0",1);
             if(testFlag("rp_wait_only"))setenv("DXVK_ANDROID_RP_BARRIER","1",1);
             if(testFlag("depth_pass_clear"))setenv("DXVK_ANDROID_DEPTH_PASS_CLEAR","1",1);
             if(testFlag("no_rp_barrier"))setenv("DXVK_ANDROID_RP_BARRIER","0",1);   // A/B of the Adreno render pass wait   // DXVK breadcrumbs: which render pass hung the GPU

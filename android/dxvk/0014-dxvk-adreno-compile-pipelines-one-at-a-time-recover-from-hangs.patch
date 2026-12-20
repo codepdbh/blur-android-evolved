@@ -1,0 +1,699 @@
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -55,6 +55,14 @@ namespace dxvk {
+      || m_vkd->vkAllocateCommandBuffers(m_vkd->device(), &cmdInfoDma, &m_sdmaBuffer) != VK_SUCCESS)
+       throw DxvkError("DxvkCommandList: Failed to allocate command buffer");
+     
++    if (hangMode(m_device)) {
++      VkEventCreateInfo eventInfo = { VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
++
++      if (m_vkd->vkCreateEvent(m_vkd->device(), &eventInfo, nullptr, &m_execEvent) != VK_SUCCESS
++       || m_vkd->vkCreateEvent(m_vkd->device(), &eventInfo, nullptr, &m_doneEvent) != VK_SUCCESS)
++        throw DxvkError("DxvkCommandList: Failed to create event");
++    }
++
+     if (m_device->hasDedicatedTransferQueue()) {
+       VkSemaphoreCreateInfo semInfo;
+       semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+@@ -76,6 +84,36 @@ namespace dxvk {
+     m_vkd->vkDestroyCommandPool(m_vkd->device(), m_transferPool, nullptr);
+     
+     m_vkd->vkDestroyFence(m_vkd->device(), m_fence, nullptr);
++
++    m_vkd->vkDestroyEvent(m_vkd->device(), m_execEvent, nullptr);
++    m_vkd->vkDestroyEvent(m_vkd->device(), m_doneEvent, nullptr);
++  }
++
++
++  int DxvkCommandList::hangMode(const DxvkDevice* device) {
++    static const int mode = [device] {
++      std::string value = env::getEnvVar("DXVK_ANDROID_HANGS");
++      if (value.size() == 1 && value[0] >= '0' && value[0] <= '3')
++        return value[0] - '0';
++      return device->adapter()->deviceProperties().vendorID == 0x5143 ? 3 : 0;
++    }();
++    return mode;
++  }
++
++
++  int DxvkCommandList::progress() const {
++    if (!m_doneEvent || m_vkd->vkGetEventStatus(m_vkd->device(), m_doneEvent) == VK_EVENT_SET)
++      return 2;
++    return m_vkd->vkGetEventStatus(m_vkd->device(), m_execEvent) == VK_EVENT_SET ? 1 : 0;
++  }
++
++
++  VkResult DxvkCommandList::resubmit() {
++    m_vkd->vkResetEvent(m_vkd->device(), m_execEvent);
++    m_vkd->vkResetEvent(m_vkd->device(), m_doneEvent);
++
++    VkResult status = m_vkd->vkResetFences(m_vkd->device(), 1, &m_fence);
++    return status == VK_SUCCESS ? this->submit(VK_NULL_HANDLE, VK_NULL_HANDLE) : status;
+   }
+   
+   
+@@ -139,7 +177,7 @@ namespace dxvk {
+     VkCommandBufferBeginInfo info;
+     info.sType            = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+     info.pNext            = nullptr;
+-    info.flags            = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    info.flags            = hangMode(m_device) >= 3 ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     info.pInheritanceInfo = nullptr;
+     
+     // Command pools were reset in reset(), once the GPU finished with them.
+@@ -152,6 +190,12 @@ namespace dxvk {
+     if (m_vkd->vkResetFences(m_vkd->device(), 1, &m_fence) != VK_SUCCESS)
+       Logger::err("DxvkCommandList: Failed to reset fence");
+     
++    if (m_doneEvent) {
++      m_vkd->vkResetEvent(m_vkd->device(), m_execEvent);
++      m_vkd->vkResetEvent(m_vkd->device(), m_doneEvent);
++      m_vkd->vkCmdSetEvent(m_execBuffer, m_execEvent, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
++    }
++
+     // Unconditionally mark the exec buffer as used. There
+     // is virtually no use case where this isn't correct.
+     m_cmdBuffersUsed = DxvkCmdBuffer::ExecBuffer;
+@@ -159,6 +203,9 @@ namespace dxvk {
+   
+   
+   void DxvkCommandList::endRecording() {
++    if (m_doneEvent)
++      m_vkd->vkCmdSetEvent(m_execBuffer, m_doneEvent, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
++
+     if (m_vkd->vkEndCommandBuffer(m_execBuffer) != VK_SUCCESS
+      || m_vkd->vkEndCommandBuffer(m_initBuffer) != VK_SUCCESS
+      || m_vkd->vkEndCommandBuffer(m_sdmaBuffer) != VK_SUCCESS)
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -83,6 +83,26 @@ namespace dxvk {
+      * \returns Synchronization status
+      */
+     VkResult synchronize();
++
++    /**
++     * \brief Android, Adreno: how a hung command list is handled
++     *
++     * When the GPU makes no progress, the kernel driver skips the rest of
++     * the submission and signals its fence as if it had run.
++     * 0: not checked, 1: logged, 2: also pause, 3: also run it again.
++     */
++    static int hangMode(const DxvkDevice* device);
++
++    /**
++     * \brief How far the GPU got with a command list whose fence signaled
++     * \returns 2 all of it, 1 up to some point of the exec buffer, 0 less
++     */
++    int progress() const;
++
++    /**
++     * \brief Submits the same commands again, without semaphores
++     */
++    VkResult resubmit();
+     
+     /**
+      * \brief Stat counters
+@@ -778,6 +798,8 @@ namespace dxvk {
+     Rc<vk::InstanceFn>  m_vki;
+     
+     VkFence             m_fence;
++    VkEvent             m_execEvent = VK_NULL_HANDLE;
++    VkEvent             m_doneEvent = VK_NULL_HANDLE;
+     
+     VkCommandPool       m_graphicsPool = VK_NULL_HANDLE;
+     VkCommandPool       m_transferPool = VK_NULL_HANDLE;
+--- a/src/dxvk/dxvk_compute.cpp
++++ b/src/dxvk/dxvk_compute.cpp
+@@ -124,6 +124,7 @@ namespace dxvk {
+       t0 = dxvk::high_resolution_clock::now();
+     
+     VkPipeline pipeline = VK_NULL_HANDLE;
++    auto lock = dxvkAndroidCompileLock();
+     if (m_vkd->vkCreateComputePipelines(m_vkd->device(),
+           m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+       Logger::err("DxvkComputePipeline: Failed to compile pipeline");
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -17,6 +17,15 @@ namespace dxvk {
+       uint32_t seq = 0, width = 0, height = 0, draws = 0, primitives = 0, attachments = 0;
+       VkFormat color0 = VK_FORMAT_UNDEFINED, depth = VK_FORMAT_UNDEFINED;
+       Rc<DxvkShader> vsFirst, fsFirst, vsLast, fsLast;
++      VkAttachmentLoadOp loadColor = VK_ATTACHMENT_LOAD_OP_LOAD, loadDepth = VK_ATTACHMENT_LOAD_OP_LOAD;
++      const void* colorImage = nullptr;
++      const void* depthImage = nullptr;
++      struct Draw {
++        Rc<DxvkShader> vs, fs;
++        uint32_t count, first, offset, instances;
++        uint8_t indexed, topology, depthTest, depthWrite, depthOp, stencil, blend, cull;
++      };
++      std::vector<Draw> list;
+     };
+     constexpr uint32_t MarkerCount = 512;
+     std::array<RenderPassMarker, MarkerCount> g_markers;
+@@ -31,7 +40,8 @@ namespace dxvk {
+     // Without that wait the Adreno 610 (Redmi Note 8) hung now and then
+     // ("GPU hang detected" in kgsl): a third of the game sessions, at any
+     // point from the intro movies to a race, each hang a frozen frame and
+-    // three in three seconds a lost device. The hazard is not identified.
++    // three in three seconds a lost device. The cause found later is parallel
++    // pipeline compilation (dxvk_graphics.cpp); the wait costs no frame rate.
+     // DXVK_ANDROID_RP_BARRIER=0/1/2 forces a mode on any GPU. Cold starts that
+     // hung on that phone, 40 of each mode interleaved:
+     // 0: no wait, 1 of 40.
+@@ -58,7 +68,8 @@ namespace dxvk {
+       return enabled;
+     }
+ 
+-    void noteMarkerDraw(const DxvkGraphicsPipelineShaders& shaders, uint32_t primitives) {
++    void noteMarkerDraw(const DxvkGraphicsPipelineShaders& shaders, const DxvkGraphicsPipelineStateInfo& state,
++        uint32_t primitives, uint32_t first, uint32_t offset, uint32_t instances, bool indexed) {
+       RenderPassMarker* marker = g_markerOpen;
+       if (!marker)
+         return;
+@@ -69,6 +80,10 @@ namespace dxvk {
+       marker->vsLast = shaders.vs;
+       marker->fsLast = shaders.fs;
+       marker->primitives += primitives;
++      marker->list.push_back({ shaders.vs, shaders.fs, primitives, first, offset, instances,
++        uint8_t(indexed), uint8_t(state.ia.primitiveTopology()), uint8_t(state.ds.enableDepthTest()),
++        uint8_t(state.ds.enableDepthWrite()), uint8_t(state.ds.depthCompareOp()), uint8_t(state.ds.enableStencilTest()),
++        uint8_t(state.omBlend[0].blendEnable()), uint8_t(state.rs.cullMode()) });
+     }
+ 
+     std::string shaderName(const Rc<DxvkShader>& shader) {
+@@ -78,24 +93,45 @@ namespace dxvk {
+ 
+ }
+ 
++// Passes the GPU did not finish although it finished later ones (a hung submission, skipped by the kernel driver) and, after a
++// lost device, all that are left. The first one of each gap is where it hung: that one with its draws.
+ extern "C" void dxvkAndroidDumpMarkers() {
+   using namespace dxvk;
+   if (!g_markerMap)
+     return;
+-  uint32_t done = *g_markerMap, last = g_markerSeq;
++  uint32_t last = g_markerSeq, done = 0;
++  for (uint32_t i = 0; i < MarkerCount; i++)
++    done = std::max(done, uint32_t(g_markerMap[i]));
+   Logger::err(str::format("GPU markers: last render pass finished ", done, ", last recorded ", last));
+-  for (uint32_t s = done > 4 ? done - 4 : 1; s <= last && s <= done + 8; s++) {
++  bool previousDone = true;
++  for (uint32_t s = last >= MarkerCount - 8 ? last - (MarkerCount - 8) : 1; s <= last && s <= done + 8; s++) {
+     const RenderPassMarker& m = g_markers[s % MarkerCount];
+-    if (m.seq != s)
++    bool finished = g_markerMap[s % MarkerCount] == s;
++    if (m.seq != s || finished) {
++      previousDone = previousDone || finished;
+       continue;
+-    Logger::err(str::format(s <= done ? "  done " : "  NOT DONE ", s, ": ", m.width, "x", m.height,
+-      " color0 ", uint32_t(m.color0), " depth ", uint32_t(m.depth), " attachments ", m.attachments,
+-      " draws ", m.draws, " count ", m.primitives,
+-      " first ", shaderName(m.vsFirst), " ", shaderName(m.fsFirst),
+-      " last ", shaderName(m.vsLast), " ", shaderName(m.fsLast)));
++    }
++    Logger::err(str::format(" NOT DONE ", s, ": ", m.width, "x", m.height,
++      " color0 ", uint32_t(m.color0), " ", m.colorImage, " load ", uint32_t(m.loadColor),
++      " depth ", uint32_t(m.depth), " ", m.depthImage, " load ", uint32_t(m.loadDepth),
++      " attachments ", m.attachments, " draws ", m.draws, " count ", m.primitives));
++    if (previousDone)
++      for (const auto& d : m.list)
++        Logger::err(str::format("   draw ", shaderName(d.vs), " ", shaderName(d.fs), d.indexed ? " indexed " : " plain ",
++          d.count, " first ", d.first, " offset ", int32_t(d.offset), " x", d.instances, " topo ", uint32_t(d.topology),
++          " z ", uint32_t(d.depthTest), uint32_t(d.depthWrite), " op ", uint32_t(d.depthOp),
++          " stencil ", uint32_t(d.stencil), " blend ", uint32_t(d.blend), " cull ", uint32_t(d.cull)));
++    previousDone = false;
+   }
+ }
+ 
++// Before skipped commands run again: their passes have to report anew.
++extern "C" void dxvkAndroidClearMarkers() {
++  if (dxvk::g_markerMap)
++    for (uint32_t i = 0; i < dxvk::MarkerCount; i++)
++      dxvk::g_markerMap[i] = 0;
++}
++
+ namespace dxvk {
+   
+   DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
+@@ -1590,10 +1626,10 @@ namespace dxvk {
+           uint32_t instanceCount,
+           uint32_t firstVertex,
+           uint32_t firstInstance) {
+-    if (unlikely(g_markerOpen != nullptr))
+-      noteMarkerDraw(m_state.gp.shaders, vertexCount * instanceCount);
+-
+     if (this->commitGraphicsState<false, false>()) {
++      if (unlikely(g_markerOpen != nullptr))
++        noteMarkerDraw(m_state.gp.shaders, m_state.gp.state, vertexCount, firstVertex, 0, instanceCount, false);
++
+       m_cmd->cmdDraw(
+         vertexCount, instanceCount,
+         firstVertex, firstInstance);
+@@ -1647,10 +1683,10 @@ namespace dxvk {
+           uint32_t firstIndex,
+           uint32_t vertexOffset,
+           uint32_t firstInstance) {
+-    if (unlikely(g_markerOpen != nullptr))
+-      noteMarkerDraw(m_state.gp.shaders, indexCount * instanceCount);
+-
+     if (this->commitGraphicsState<true, false>()) {
++      if (unlikely(g_markerOpen != nullptr))
++        noteMarkerDraw(m_state.gp.shaders, m_state.gp.state, indexCount, firstIndex, vertexOffset, instanceCount, true);
++
+       m_cmd->cmdDrawIndexed(
+         indexCount, instanceCount,
+         firstIndex, vertexOffset,
+@@ -4143,6 +4179,14 @@ namespace dxvk {
+         marker.color0 = framebuffer->getColorTarget(0).view->info().format;
+       if (framebuffer->getDepthTarget().view != nullptr)
+         marker.depth = framebuffer->getDepthTarget().view->info().format;
++      if (marker.attachments && framebuffer->getColorTarget(0).view != nullptr) {
++        marker.colorImage = framebuffer->getColorTarget(0).view->image().ptr();
++        marker.loadColor = ops.colorOps[0].loadOp;
++      }
++      if (framebuffer->getDepthTarget().view != nullptr) {
++        marker.depthImage = framebuffer->getDepthTarget().view->image().ptr();
++        marker.loadDepth = ops.depthOps.loadOpD;
++      }
+       g_markerOpen = &marker;
+     }
+   }
+@@ -4166,20 +4210,20 @@ namespace dxvk {
+       std::lock_guard<std::mutex> lock(g_markerMutex);
+       if (g_markerBuffer == nullptr) {
+         DxvkBufferCreateInfo info;
+-        info.size   = 64;
++        info.size   = 4 * MarkerCount;
+         info.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+         info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+         info.access = VK_ACCESS_TRANSFER_WRITE_BIT;
+         g_markerBuffer = m_device->createBuffer(info,
+           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+         g_markerMap = reinterpret_cast<volatile uint32_t*>(g_markerBuffer->mapPtr(0));
+-        *g_markerMap = 0;
++        std::memset(const_cast<uint32_t*>(g_markerMap), 0, 4 * MarkerCount);
+       }
+       auto slice = g_markerBuffer->getSliceHandle();
+       m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer,
+         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+         0, 0, nullptr, 0, nullptr, 0, nullptr);
+-      m_cmd->cmdFillBuffer(slice.handle, slice.offset, 4, g_markerOpen->seq);
++      m_cmd->cmdFillBuffer(slice.handle, slice.offset + 4 * (g_markerOpen->seq % MarkerCount), 4, g_markerOpen->seq);
+       m_cmd->trackResource<DxvkAccess::Write>(g_markerBuffer);
+       g_markerOpen = nullptr;
+     }
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -8,6 +8,28 @@
+ #include "dxvk_state_cache.h"
+ 
+ namespace dxvk {
++
++  std::atomic<uint32_t> g_dxvkPipelineGeneration = { 0u };
++
++  // The 2020 Adreno 6xx driver (Redmi Note 8) is not safe when several threads
++  // compile pipelines at once, which the state cache workers do as the game
++  // starts: now and then one pipeline came out so that the GPU hung every time
++  // it was drawn, for as long as the process lived. Cold starts through the
++  // first movie, interleaved: 7 of 60 hung with parallel compilation, 0 of 60
++  // one at a time. DXVK_ANDROID_SERIAL_PIPES=0/1 forces it off/on on any GPU.
++  static std::atomic<bool> g_serialCompile = { false };
++
++  void dxvkAndroidSetCompileMode(uint32_t vendorId) {
++    std::string value = env::getEnvVar("DXVK_ANDROID_SERIAL_PIPES");
++    g_serialCompile = value == "0" || value == "1" ? value == "1" : vendorId == 0x5143;
++    Logger::warn(str::format("DXVK: pipelines compile ", g_serialCompile ? "one at a time" : "in parallel"));
++  }
++
++  std::unique_lock<std::mutex> dxvkAndroidCompileLock() {
++    static std::mutex mutex;
++    return g_serialCompile ? std::unique_lock<std::mutex>(mutex) : std::unique_lock<std::mutex>();
++  }
++
+   // False when the device lacks depthClamp (set before device creation).
+   bool g_dxvkDepthClamp = true;
+ 
+@@ -445,8 +467,9 @@ namespace dxvk {
+         return m_vkd->vkCreateGraphicsPipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+       });
+     } else {
++      auto lock = dxvkAndroidCompileLock();
+       createResult = m_vkd->vkCreateGraphicsPipelines(m_vkd->device(),
+-        m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline);
++        g_dxvkPipelineGeneration.load() ? VK_NULL_HANDLE : m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline);
+     }
+     if (createResult != VK_SUCCESS) {
+       Logger::err("DxvkGraphicsPipeline: Failed to compile pipeline");
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -74,6 +74,12 @@ namespace dxvk {
+    * Stores a state vector and the
+    * corresponding pipeline handle.
+    */
++  // Android: pipelines of an older generation are not used again (after GPU hangs, dxvk_queue.cpp).
++  extern std::atomic<uint32_t> g_dxvkPipelineGeneration;
++  // Android: held while the driver compiles a pipeline, on GPUs whose driver needs it.
++  void dxvkAndroidSetCompileMode(uint32_t vendorId);
++  std::unique_lock<std::mutex> dxvkAndroidCompileLock();
++
+   class DxvkGraphicsPipelineInstance {
+ 
+   public:
+@@ -89,7 +95,8 @@ namespace dxvk {
+             VkPipeline                      pipe)
+     : m_stateVector (state),
+       m_renderPass  (rp),
+-      m_pipeline    (pipe) { }
++      m_pipeline    (pipe),
++      m_generation  (g_dxvkPipelineGeneration.load()) { }
+ 
+     /**
+      * \brief Checks for matching pipeline state
+@@ -102,6 +109,7 @@ namespace dxvk {
+       const DxvkGraphicsPipelineStateInfo&  state,
+       const DxvkRenderPass*                 rp) {
+       return m_renderPass  == rp
++          && m_generation  == g_dxvkPipelineGeneration.load(std::memory_order_relaxed)
+           && m_stateVector == state;
+     }
+ 
+@@ -118,6 +126,7 @@ namespace dxvk {
+     DxvkGraphicsPipelineStateInfo m_stateVector;
+     const DxvkRenderPass*         m_renderPass;
+     VkPipeline                    m_pipeline;
++    uint32_t                      m_generation = 0;
+ 
+   };
+ 
+--- a/src/dxvk/dxvk_meta_blit.cpp
++++ b/src/dxvk/dxvk_meta_blit.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_graphics.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_blit.h"
+ 
+@@ -592,6 +593,7 @@ namespace dxvk {
+     info.basePipelineIndex      = -1;
+     
+     VkPipeline result = VK_NULL_HANDLE;
++    auto compileLock = dxvkAndroidCompileLock();
+     if (m_vkd->vkCreateGraphicsPipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaBlitObjects: Failed to create graphics pipeline");
+     return result;
+--- a/src/dxvk/dxvk_meta_clear.cpp
++++ b/src/dxvk/dxvk_meta_clear.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_graphics.h"
+ #include "dxvk_meta_clear.h"
+ #include "dxvk_device.h"
+ 
+@@ -197,6 +198,7 @@ namespace dxvk {
+     
+     VkPipeline result = VK_NULL_HANDLE;
+     
++    auto compileLock = dxvkAndroidCompileLock();
+     const VkResult status = m_vkd->vkCreateComputePipelines(
+       m_vkd->device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &result);
+     
+--- a/src/dxvk/dxvk_meta_copy.cpp
++++ b/src/dxvk/dxvk_meta_copy.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_graphics.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_copy.h"
+ 
+@@ -362,6 +363,7 @@ namespace dxvk {
+     pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+     pipelineInfo.basePipelineIndex = -1;
+ 
++    auto compileLock = dxvkAndroidCompileLock();
+     if (m_vkd->vkCreateComputePipelines(m_vkd->device(), VK_NULL_HANDLE,
+         1, &pipelineInfo, nullptr, &pipeline.pipeHandle) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaCopyObjects: Failed to create compute pipeline");
+@@ -688,6 +690,7 @@ namespace dxvk {
+     info.basePipelineIndex      = -1;
+     
+     VkPipeline result = VK_NULL_HANDLE;
++    auto compileLock = dxvkAndroidCompileLock();
+     if (m_vkd->vkCreateGraphicsPipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaCopyObjects: Failed to create graphics pipeline");
+     return result;
+--- a/src/dxvk/dxvk_meta_pack.cpp
++++ b/src/dxvk/dxvk_meta_pack.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_graphics.h"
+ #include "dxvk_meta_pack.h"
+ #include "dxvk_device.h"
+ 
+@@ -274,6 +275,7 @@ namespace dxvk {
+ 
+     VkPipeline result = VK_NULL_HANDLE;
+ 
++    auto compileLock = dxvkAndroidCompileLock();
+     VkResult status = m_vkd->vkCreateComputePipelines(
+       m_vkd->device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &result);
+     
+--- a/src/dxvk/dxvk_meta_resolve.cpp
++++ b/src/dxvk/dxvk_meta_resolve.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_graphics.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_resolve.h"
+ 
+@@ -707,6 +708,7 @@ namespace dxvk {
+     info.basePipelineIndex      = -1;
+     
+     VkPipeline result = VK_NULL_HANDLE;
++    auto compileLock = dxvkAndroidCompileLock();
+     if (m_vkd->vkCreateGraphicsPipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaCopyObjects: Failed to create graphics pipeline");
+     return result;
+--- a/src/dxvk/dxvk_pipecache.cpp
++++ b/src/dxvk/dxvk_pipecache.cpp
+@@ -10,6 +10,7 @@
+ // cache whose load did not finish (driver crash), so a bad file cannot keep
+ // the game from starting. Without DXVK_STATE_CACHE_PATH nothing is stored.
+ #include "dxvk_pipecache.h"
++#include "dxvk_graphics.h"
+ 
+ #include <chrono>
+ #include <cstdio>
+@@ -117,12 +118,15 @@ namespace dxvk {
+ 
+   void DxvkPipelineCache::save() {
+     size_t size = 0;
++    auto compileLock = dxvkAndroidCompileLock();
+     if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &size, nullptr) != VK_SUCCESS
+      || size <= m_savedSize)
+       return;
+     std::vector<char> data(size);
+     if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &size, data.data()) != VK_SUCCESS)
+       return;
++    if (compileLock)
++      compileLock.unlock();
+     std::string temporary = m_path + ".tmp";
+     { std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+       file.write(data.data(), std::streamsize(size));
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -9,6 +9,7 @@ namespace dxvk {
+           DxvkRenderPassPool* passManager)
+   : m_device    (device),
+     m_cache     (new DxvkPipelineCache(device->vkd(), device->properties().core.properties)) {
++    dxvkAndroidSetCompileMode(device->adapter()->deviceProperties().vendorID);
+     std::string useStateCache = env::getEnvVar("DXVK_STATE_CACHE");
+     
+     if (useStateCache != "0" && device->config().enableStateCache)
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,10 +1,14 @@
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
++#include "dxvk_graphics.h"
++
++#include <thread>
+ 
+ // Android: told when the GPU loses the device, so the game can stop instead of
+ // drawing nothing forever (blur_android guest_runtime.cpp).
+ extern "C" void dxvkAndroidDeviceLost(int status) __attribute__((weak));
+ extern "C" void dxvkAndroidDumpMarkers();
++extern "C" void dxvkAndroidClearMarkers();
+ 
+ namespace dxvk {
+   
+@@ -105,6 +109,8 @@ namespace dxvk {
+       // Submit command buffer to device
+       VkResult status = VK_NOT_READY;
+ 
++      this->waitForHangRecovery();
++
+       if (m_lastError != VK_ERROR_DEVICE_LOST) {
+         std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
+ 
+@@ -129,7 +135,7 @@ namespace dxvk {
+ 
+       if (status == VK_SUCCESS) {
+         if (entry.submit.cmdList != nullptr)
+-          m_finishQueue.push(std::move(entry));
++          m_finishQueue.push_back(std::move(entry));
+       } else if (status == VK_ERROR_DEVICE_LOST || entry.submit.cmdList != nullptr) {
+         Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+         m_lastError = status;
+@@ -147,6 +153,103 @@ namespace dxvk {
+   }
+   
+   
++  void DxvkSubmissionQueue::waitForHangRecovery() {
++    while (m_recovering.load() && !m_stopped.load())
++      std::this_thread::sleep_for(std::chrono::milliseconds(2));
++  }
++
++
++  // The kernel driver of Adreno GPUs (kgsl) skips a submission in which the GPU
++  // hung and carries on with the next one, but the fourth hang in a process
++  // within three seconds of the first ends its GPU context, which is a lost
++  // device. So nothing new is submitted for a moment, longer the closer that
++  // limit is, and then the skipped commands run again: a texture or vertex
++  // upload among them would otherwise be missing for the rest of the game.
++  void DxvkSubmissionQueue::recoverHungCmdList(DxvkCommandList* cmdList) {
++    using namespace std::chrono;
++
++    int mode = DxvkCommandList::hangMode(m_device);
++    m_recovering.store(mode >= 2);
++
++    auto now = dxvk::high_resolution_clock::now();
++
++    if (!m_hangsInWindow || now - m_hangWindow > milliseconds(3000)) {
++      m_hangWindow = now;
++      m_hangsInWindow = 0;
++    }
++
++    m_hangs += 1;
++    m_hangsInWindow += 1;
++
++    milliseconds pause(m_hangsInWindow == 1 ? 100 : 300);
++
++    if (m_hangsInWindow >= 3)
++      pause = duration_cast<milliseconds>(m_hangWindow + milliseconds(3200) - now);
++
++    Logger::err(str::format("GPU hang ", m_hangs, " (", m_hangsInWindow, " in 3 s): the driver skipped a submission ",
++      cmdList->progress() ? "part way" : "before its draws", ", pause ", mode >= 2 ? pause.count() : 0, " ms"));
++
++    dxvkAndroidDumpMarkers();
++
++    if (mode < 2)
++      return;
++
++    auto end = now + pause;
++    while (dxvk::high_resolution_clock::now() < end && !m_stopped.load())
++      std::this_thread::sleep_for(milliseconds(5));
++
++    static const bool rebuild = env::getEnvVar("DXVK_ANDROID_HANG_REBUILD") != "0";
++    if (rebuild && m_hangs == 2) {
++      g_dxvkPipelineGeneration += 1;
++      Logger::err("GPU hang 2: every pipeline is compiled anew from here");
++    }
++
++    // The GPU has finished what was in flight. Those that hung too count in the
++    // same window, and the one that runs again now may be the fourth.
++    uint32_t others = 0;
++
++    { std::unique_lock<dxvk::mutex> lock(m_mutex);
++      for (auto& entry : m_finishQueue)
++        if (entry.submit.cmdList != nullptr
++         && entry.submit.cmdList->synchronize() == VK_SUCCESS
++         && entry.submit.cmdList->progress() < 2)
++          others += 1;
++    }
++
++    if (m_hangsInWindow + others >= 2) {  // one more may have been on its way to the GPU
++      end = m_hangWindow + milliseconds(3200);
++      while (dxvk::high_resolution_clock::now() < end && !m_stopped.load())
++        std::this_thread::sleep_for(milliseconds(5));
++    }
++
++    if (mode >= 3 && !m_stopped.load()) {
++      VkResult status;
++
++      dxvkAndroidClearMarkers();
++
++      { std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
++        status = cmdList->resubmit();
++      }
++
++      if (status == VK_SUCCESS)
++        status = cmdList->synchronize();
++
++      int progress = status == VK_SUCCESS ? cmdList->progress() : 0;
++
++      if (progress < 2)
++        m_hangsInWindow += 1;
++
++      Logger::err(str::format("GPU hang ", m_hangs, ": the submission ran again, ",
++        status != VK_SUCCESS ? "error" : progress == 2 ? "complete" : "hung again"));
++
++      if (progress < 2)
++        dxvkAndroidDumpMarkers();
++    }
++
++    m_recovering.store(false);
++  }
++
++
+   void DxvkSubmissionQueue::finishCmdLists() {
+     env::setThreadName("dxvk-queue");
+ 
+@@ -174,6 +277,9 @@ namespace dxvk {
+       
+       if (status != VK_ERROR_DEVICE_LOST)
+         status = entry.submit.cmdList->synchronize();
++
++      if (status == VK_SUCCESS && entry.submit.cmdList->progress() < 2)
++        this->recoverHungCmdList(entry.submit.cmdList.ptr());
+       
+       if (status != VK_SUCCESS) {
+         Logger::err(str::format("DxvkSubmissionQueue: Failed to sync fence: ", status));
+@@ -192,7 +298,7 @@ namespace dxvk {
+       lock = std::unique_lock<dxvk::mutex>(m_mutex);
+       m_pending -= 1;
+ 
+-      m_finishQueue.pop();
++      m_finishQueue.pop_front();
+       m_finishCond.notify_all();
+     }
+   }
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -2,6 +2,7 @@
+ 
+ #include <condition_variable>
+ #include <mutex>
++#include <deque>
+ #include <queue>
+ 
+ #include "../util/thread.h"
+@@ -181,7 +182,7 @@ namespace dxvk {
+     dxvk::condition_variable    m_finishCond;
+ 
+     std::queue<DxvkSubmitEntry> m_submitQueue;
+-    std::queue<DxvkSubmitEntry> m_finishQueue;
++    std::deque<DxvkSubmitEntry> m_finishQueue;
+ 
+     dxvk::thread                m_submitThread;
+     dxvk::thread                m_finishThread;
+@@ -192,6 +193,15 @@ namespace dxvk {
+     void submitCmdLists();
+ 
+     void finishCmdLists();
++
++    // Android: a command list the GPU hung in (DxvkCommandList::hangMode)
++    void recoverHungCmdList(DxvkCommandList* cmdList);
++    void waitForHangRecovery();
++
++    std::atomic<bool>           m_recovering = { false };
++    uint32_t                    m_hangs = 0;
++    uint32_t                    m_hangsInWindow = 0;
++    dxvk::high_resolution_clock::time_point m_hangWindow;
+     
+   };
+   
