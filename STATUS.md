@@ -47,7 +47,8 @@ What was found on the way:
   - A hung submission hung again when the same commands were submitted 100 ms
     later, and one process hung 13 times, nearly always at the same draw.
   - Interleaved cold starts: one thread at a time 0 of 100 hung, in parallel 9 of
-    80. Eight race starts and four measured races more: none.
+    80. Race starts: none of 12 hung one at a time, 1 of 10 in parallel (a lost
+    device as the race began, as once before).
   - In the two processes that lived past their second hang, compiling every
     pipeline anew ended the hangs.
   DXVK 0014 compiles one pipeline at a time on Adreno (flag `parallel_pipes`
@@ -72,8 +73,8 @@ Open:
   colour comes from a light probe the game sets per plant (`g_SHNode`, vertex
   constants c37-c39). Not captured yet; the flag `draw_dump` records a frame's
   draws for that. In the good races dumped, the state filter matched the device.
-  A badly compiled pipeline (above) would explain it, but that is not shown: ten
-  race starts watched on screen had no orange, two of them before DXVK 0014.
+  A badly compiled pipeline (above) would explain it, but that is not shown: 20
+  race starts watched on screen had no orange, 12 of them compiling in parallel.
 
 ## Environment
 
