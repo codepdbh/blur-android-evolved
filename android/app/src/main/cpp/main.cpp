@@ -239,28 +239,64 @@ struct Host {
     std::string guestStatus;
     GuestBootWorker guestWorker;
 };
-static GamepadInput gamepad;
-// Device ids the Java side accepted as real gamepads (updateGamepads). Events
-// from anything else never reach the pad: several MediaTek phones expose
-// sensors and side keys as joysticks whose X axis rests off centre.
+// Up to four controllers, one per XInput user (Blur's split screen wants one pad
+// per player). Slot 0 is player 1: it also drives the DirectInput joystick and
+// the menu keys; the others only reach the game through XInput.
+struct PadSlot {int32_t device=-1;GamepadInput input;};
+static PadSlot pads[4];
+// Device ids the Java side accepted as real gamepads (updateGamepads), in the
+// order they were connected. Events from anything else never reach a pad:
+// several MediaTek phones expose sensors and side keys as joysticks whose X
+// axis rests off centre.
 static std::mutex gamepadDevicesMutex;
 static std::vector<int32_t> gamepadDevices;
-static std::atomic<bool> gamepadsRemoved{false};
+static std::atomic<bool> gamepadsChanged{false};
 static bool acceptedGamepad(const AInputEvent* event){
     std::lock_guard<std::mutex> lock(gamepadDevicesMutex);
     return std::find(gamepadDevices.begin(),gamepadDevices.end(),AInputEvent_getDeviceId(event))!=gamepadDevices.end();
 }
 static void setPadKey(unsigned scan,bool down){setGuestKey(scan,down);}
-static void publishPad(){
-    auto state=gamepad.padState();
+static void noPadKey(unsigned,bool){}
+static void publishPad(unsigned slot){
+    auto state=pads[slot].input.padState();
     // Z: LT pushes it one way and RT the other, as DirectInput shows an Xbox pad.
     const float axes[6]={state.leftX,state.leftY,state.leftTrigger-state.rightTrigger,state.rightX,state.rightY,0.f};
-    setGuestPad(axes,state.buttons,state.hatX,state.hatY);
+    setGuestPad(slot,axes,state.leftTrigger,state.rightTrigger,state.buttons,state.hatX,state.hatY);
+}
+static void releasePad(unsigned slot){
+    if(slot==0)pads[0].input.releaseAll(setPadKey);else pads[slot].input.releaseAll(noPadKey);
+    publishPad(slot);
+}
+// Native app thread only (onInput and the main loop): keeps every pad that is
+// still connected in its slot, frees the slots of removed pads and gives new
+// pads the lowest free slot, so player 2 stays player 2 when player 1's pad
+// reconnects.
+static void assignPadSlots(){
+    std::vector<int32_t> devices;{std::lock_guard<std::mutex> lock(gamepadDevicesMutex);devices=gamepadDevices;}
+    for(unsigned slot=0;slot<4;++slot)
+        if(pads[slot].device>=0&&std::find(devices.begin(),devices.end(),pads[slot].device)==devices.end()){
+            __android_log_print(ANDROID_LOG_INFO,"BLUR","Gamepad %d left player %u",pads[slot].device,slot+1);
+            releasePad(slot);pads[slot].device=-1;
+        }
+    for(int32_t device:devices){
+        bool placed=false;for(auto& pad:pads)placed|=pad.device==device;if(placed)continue;
+        for(unsigned slot=0;slot<4;++slot)if(pads[slot].device<0){
+            pads[slot].device=device;pads[slot].input=GamepadInput{};
+            __android_log_print(ANDROID_LOG_INFO,"BLUR","Gamepad %d is player %u",device,slot+1);break;
+        }
+    }
+    uint32_t mask=1;for(unsigned slot=1;slot<4;++slot)if(pads[slot].device>=0)mask|=1u<<slot;
+    setGuestPadUsers(mask);
+}
+static int padSlotFor(const AInputEvent* event){
+    int32_t device=AInputEvent_getDeviceId(event);
+    for(unsigned slot=0;slot<4;++slot)if(pads[slot].device==device)return int(slot);
+    return -1;
 }
 static void onCommand(android_app* app, int32_t command) {
     auto& h = *static_cast<Host*>(app->userData);
     if (command == APP_CMD_RESUME) { h.resumed = true; h.failed = false; }
-    if (command == APP_CMD_PAUSE) { setGuestPaused(true);gamepad.releaseAll(setPadKey);clearGuestInput();h.resumed = false; h.renderer.stop();acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr); }
+    if (command == APP_CMD_PAUSE) { setGuestPaused(true);for(unsigned slot=0;slot<4;++slot)releasePad(slot);clearGuestInput();h.resumed = false; h.renderer.stop();acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr); }
     if (command == APP_CMD_TERM_WINDOW || command == APP_CMD_WINDOW_RESIZED || command == APP_CMD_INIT_WINDOW) {
         setGuestPaused(true);h.renderer.stop(); h.failed = false;
         acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr);
@@ -280,25 +316,36 @@ static void notePadUse(const AInputEvent* event){
 extern "C" JNIEXPORT jboolean JNICALL Java_com_androidevolved_blur_GameActivity_nativeGamepadUsed(JNIEnv*,jclass){return gamepadUsed.exchange(false)?JNI_TRUE:JNI_FALSE;}
 static int32_t onInput(android_app*,AInputEvent* event){
     int32_t type=AInputEvent_getType(event);
-    gamepad.setKeyEmulation(!guestGamepadInUse());
+    if(gamepadsChanged.exchange(false))assignPadSlots();
+    int slot=acceptedGamepad(event)?padSlotFor(event):-1;
+    // A fifth controller is accepted but has no player: swallow its input.
+    bool fifth=slot<0&&acceptedGamepad(event);
+    if(slot>=0){
+        // Only player 1's pad becomes menu keys; DirectInput is also player 1.
+        pads[slot].input.setKeyEmulation(slot==0&&!guestGamepadInUse());
+    }
     if(type==AINPUT_EVENT_TYPE_MOTION){
-        if(!acceptedGamepad(event))return 0;
-        bool handled=gamepad.motion(event,guestDrivingControls(),setPadKey);if(handled){notePadUse(event);publishPad();}return handled?1:0;
+        if(slot<0)return fifth&&GamepadInput::isGamepad(event)?1:0;
+        bool handled=slot==0?pads[0].input.motion(event,guestDrivingControls(),setPadKey):pads[slot].input.motion(event,guestDrivingControls(),noPadKey);
+        if(handled){notePadUse(event);publishPad(unsigned(slot));}return handled?1:0;
     }
     if(type!=AINPUT_EVENT_TYPE_KEY)return 0;
     // Any key of an accepted pad, whatever source it reports (pads in keyboard
     // mode send KEYBOARD); keys it does not map fall through to the table below.
-    if(acceptedGamepad(event)&&gamepad.key(event,guestDrivingControls(),setPadKey)){notePadUse(event);publishPad();return 1;}
+    if(slot>=0&&(slot==0?pads[0].input.key(event,guestDrivingControls(),setPadKey):pads[slot].input.key(event,guestDrivingControls(),noPadKey))){notePadUse(event);publishPad(unsigned(slot));return 1;}
+    if(slot>0)return GamepadInput::isGamepad(event)?1:0;  // other players' unmapped keys never reach player 1
     int32_t key=AKeyEvent_getKeyCode(event);unsigned scan=0;
     switch(key){
     case AKEYCODE_DPAD_UP:scan=0xc8;break;case AKEYCODE_DPAD_DOWN:scan=0xd0;break;
     case AKEYCODE_DPAD_LEFT:scan=0xcb;break;case AKEYCODE_DPAD_RIGHT:scan=0xcd;break;
     case AKEYCODE_ENTER:case AKEYCODE_BUTTON_A:scan=0x1c;break;
     case AKEYCODE_ESCAPE:case AKEYCODE_BACK:case AKEYCODE_BUTTON_B:scan=1;break;
-    case AKEYCODE_SPACE:case AKEYCODE_BUTTON_X:scan=0x39;break;
+    case AKEYCODE_SPACE:scan=0x39;break;
+    case AKEYCODE_F1:scan=0x3b;break;
     case AKEYCODE_DEL:scan=0xe;break;
-    case AKEYCODE_SHIFT_LEFT:case AKEYCODE_BUTTON_Y:scan=0x2a;break;
+    case AKEYCODE_SHIFT_LEFT:scan=0x2a;break;
     case AKEYCODE_CTRL_LEFT:scan=0x1d;break;case AKEYCODE_TAB:scan=0xf;break;
+    case AKEYCODE_SHIFT_RIGHT:case AKEYCODE_BUTTON_X:scan=0x36;break;case AKEYCODE_CTRL_RIGHT:case AKEYCODE_BUTTON_Y:scan=0x9d;break;
     default:{static const unsigned letters[]={0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,0x31,0x18,0x19,0x10,0x13,0x1f,0x14,0x16,0x2f,0x11,0x2d,0x15,0x2c};
         if(key>=AKEYCODE_A&&key<=AKEYCODE_Z)scan=letters[key-AKEYCODE_A];
         else if(key>=AKEYCODE_0&&key<=AKEYCODE_9)scan=key==AKEYCODE_0?0xb:unsigned(key-AKEYCODE_0)+1;
@@ -342,11 +389,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nati
     if(ids){jsize count=env->GetArrayLength(ids);devices.resize(size_t(count));if(count)env->GetIntArrayRegion(ids,0,count,devices.data());}
     std::lock_guard<std::mutex> lock(gamepadDevicesMutex);
     if(devices!=gamepadDevices)__android_log_print(ANDROID_LOG_INFO,"BLUR","Accepted gamepads: %zu device(s)",devices.size());
-    if(devices.size()<gamepadDevices.size())gamepadsRemoved=true;
     gamepadDevices=std::move(devices);
+    gamepadsChanged=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeWidescreen(JNIEnv*,jclass,jboolean enabled){setGuestWidescreen(enabled==JNI_TRUE);}
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeNetworkIdentity(JNIEnv*,jclass,jlong identity){setGuestNetworkIdentity(uint64_t(identity));}
+extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeLanNetwork(JNIEnv*,jclass,jlong handle){setGuestLanNetwork(uint64_t(handle));}
 // Minimap at the top-left: the bottom-left corner sits under the steering thumb.
 extern "C" JNIEXPORT void JNICALL Java_com_androidevolved_blur_GameActivity_nativeOnlineServer(JNIEnv* env,jclass,jstring host){
     const char* text=env->GetStringUTFChars(host,nullptr);setGuestOnlineServer(text?text:"");env->ReleaseStringUTFChars(host,text);
@@ -430,8 +478,8 @@ void android_main(android_app* app) {
         const bool active = host.resumed && app->window && !host.failed;
         int id = ALooper_pollOnce(active ? (d3d9RequestsSurface()?16:0) : -1, nullptr, &events, reinterpret_cast<void**>(&source));
         if (id >= 0 && source) source->process(app, source);
-        if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
-        gamepad.setKeyEmulation(!guestGamepadInUse());gamepad.refresh(guestDrivingControls(),setPadKey);
+        if(gamepadsChanged.exchange(false))assignPadSlots();
+        pads[0].input.setKeyEmulation(!guestGamepadInUse());pads[0].input.refresh(guestDrivingControls(),setPadKey);
         if (app->destroyRequested) break;
         if (!host.resumed || !app->window || host.failed) continue;
         try {

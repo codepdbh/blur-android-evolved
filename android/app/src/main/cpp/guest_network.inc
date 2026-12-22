@@ -14,16 +14,24 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <android/multinetwork.h>
 
 std::string onlineServer="eahub.eu";
 std::array<uint8_t,6> guestNetworkMac{0x02,0x4e,0,0,0,1};
+// The Wi-Fi (or Ethernet) network, from GameActivity; 0 while there is none.
+// LAN games must go out through it even when Android's default network is
+// mobile data (a Wi-Fi without internet, another phone's hotspot).
+std::atomic<uint64_t> lanNetwork{0};
 namespace net {
 constexpr uint32_t socketError=0xffffffffu,invalidSocket=0xffffffffu;
 constexpr uint32_t wsaEinval=10022,wsaEwouldblock=10035,wsaEnotsock=10038,wsaEfault=10014,wsaEmsgsize=10040,
     wsaEtimedout=10060,wsaEafnosupport=10047,wsaNotinitialised=10093,wsaHostNotFound=11001,wsaNoData=11004;
 constexpr char localHostName[]="blur-android";
 // icmp: a Windows raw ICMP socket (ping) on an unprivileged Linux ping socket; see icmpReceive.
-struct Socket{int fd;bool guestNonBlocking=false,connecting=false,icmp=false;uint16_t icmpId=0;uint32_t recvTimeout=0,sendTimeout=0;std::set<std::string> peersLogged;
+// udp/onLan: datagram socket / already tied to the Wi-Fi network. boundAddress:
+// the local address the guest bound to while the host socket listens on any
+// address (see socketBind).
+struct Socket{int fd;bool guestNonBlocking=false,connecting=false,icmp=false,udp=false,onLan=false;in_addr boundAddress{};uint16_t icmpId=0;uint32_t recvTimeout=0,sendTimeout=0;std::set<std::string> peersLogged;
     struct Counter{uint32_t sentPackets=0,sentBytes=0,receivedPackets=0,receivedBytes=0;};
     std::map<std::string,Counter> traffic;std::chrono::steady_clock::time_point nextSummary{};};
 std::map<uint32_t,Socket> sockets;
@@ -153,16 +161,60 @@ void count(uint32_t handle,Socket& socket,const std::string& peer,bool sent,ssiz
 }
 bool hardError(ssize_t result){return result<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK;}
 bool localName(const std::string& name){return name==localHostName||name=="localhost";}
+bool startsWith(const char* name,const char* prefix){return std::strncmp(name,prefix,std::strlen(prefix))==0;}
+// Order of the phone's interfaces as the guest sees them. Blur, like most PC
+// games, takes the first address as "this machine" for LAN games (on PC the
+// known fix is disabling every adapter but the LAN one), while Android lists
+// loopback, dummy0 and the mobile data links before wlan0. Wi-Fi, Ethernet
+// and the hotspot come first; dummy and the CLAT interfaces carry no traffic
+// and are hidden; mobile data stays, last. -1: hide.
+int interfaceRank(const ifaddrs* entry){
+    const char* name=entry->ifa_name?entry->ifa_name:"";
+    if(entry->ifa_flags&IFF_LOOPBACK)return 4;
+    if(startsWith(name,"dummy")||startsWith(name,"v4-")||startsWith(name,"tun"))return -1;
+    if(startsWith(name,"wlan")||startsWith(name,"swlan")||startsWith(name,"eth")||startsWith(name,"ap")||startsWith(name,"wifi")||startsWith(name,"softap"))return 0;
+    if(startsWith(name,"rmnet")||startsWith(name,"ccmni")||startsWith(name,"seth")||startsWith(name,"pdp")||startsWith(name,"clat"))return 3;
+    return 2;
+}
+// getifaddrs' IPv4 entries that are up, in interfaceRank order.
+std::vector<const ifaddrs*> lanInterfaces(ifaddrs* list){
+    std::vector<std::pair<int,const ifaddrs*>> ranked;
+    for(auto* entry=list;entry;entry=entry->ifa_next){
+        if(!entry->ifa_addr||entry->ifa_addr->sa_family!=AF_INET||!(entry->ifa_flags&IFF_UP))continue;
+        int rank=interfaceRank(entry);if(rank>=0)ranked.push_back({rank,entry});
+    }
+    std::stable_sort(ranked.begin(),ranked.end(),[](auto& a,auto& b){return a.first<b.first;});
+    std::vector<const ifaddrs*> result;for(auto& item:ranked)result.push_back(item.second);
+    static std::string logged;std::string order;
+    for(auto* entry:result){char text[INET_ADDRSTRLEN]{};inet_ntop(AF_INET,&reinterpret_cast<sockaddr_in*>(entry->ifa_addr)->sin_addr,text,sizeof text);order+=std::string(" ")+entry->ifa_name+"="+text;}
+    if(order!=logged){logged=order;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Winsock: interfaces for the game:%s",order.c_str());}
+    return result;
+}
 std::vector<in_addr> interfaceAddresses(bool includeLoopback){
     std::vector<in_addr> found;ifaddrs* list=nullptr;
     if(getifaddrs(&list)==0){
-        for(auto* entry=list;entry;entry=entry->ifa_next)
-            if(entry->ifa_addr&&entry->ifa_addr->sa_family==AF_INET&&(entry->ifa_flags&IFF_UP)&&(includeLoopback||!(entry->ifa_flags&IFF_LOOPBACK)))
+        for(auto* entry:lanInterfaces(list))
+            if(includeLoopback||!(entry->ifa_flags&IFF_LOOPBACK))
                 found.push_back(reinterpret_cast<sockaddr_in*>(entry->ifa_addr)->sin_addr);
         freeifaddrs(list);
     }
     if(found.empty()){in_addr loopback{};loopback.s_addr=htonl(INADDR_LOOPBACK);found.push_back(loopback);}
     return found;
+}
+// Broadcast, private (RFC 1918), link-local and multicast destinations: LAN traffic.
+bool lanDestination(const sockaddr_storage& address){
+    if(address.ss_family!=AF_INET)return false;
+    uint32_t ip=ntohl(reinterpret_cast<const sockaddr_in*>(&address)->sin_addr.s_addr);
+    return ip==0xffffffffu||(ip>>24)==10||(ip>>20)==0xac1||(ip>>16)==0xc0a8||(ip>>16)==0xa9fe||(ip>>28)==0xe;
+}
+// Ties a UDP socket to the Wi-Fi network before its first LAN datagram; with
+// Wi-Fi as the default network this changes nothing.
+void useLan(Socket& socket){
+    uint64_t network=lanNetwork.load();
+    if(socket.onLan||!socket.udp||!network)return;
+    socket.onLan=true;
+    if(android_setsocknetwork(net_handle_t(network),socket.fd))
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Winsock: no se pudo usar la red Wi-Fi para LAN: %s",std::strerror(errno));
 }
 bool endsWith(const std::string& value,const std::string& suffix){
     return value.size()>=suffix.size()&&value.compare(value.size()-suffix.size(),suffix.size(),suffix)==0;
@@ -211,7 +263,7 @@ void socketCreate(){
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"BLUR","Winsock: socket(af=%u,type=%u,protocol=%u) fallo: %s",family,type,protocol,std::strerror(errno));
         lastError=net::wsaError(errno);ret(net::invalidSocket,3);return;
     }
-    uint32_t handle=net::newHandle(fd,false);
+    uint32_t handle=net::newHandle(fd,false);net::sockets[handle].udp=type==SOCK_DGRAM;
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Winsock: socket %08x %s from %08x",handle,type==SOCK_STREAM?"TCP":"UDP",read32(g_esp));
     ret(handle,3);
 }
@@ -226,8 +278,17 @@ void socketBind(){
     if(!length){ret(net::fail(net::wsaEfault),3);return;}
     // A raw ICMP socket ignores the port; on a ping socket it is the echo id and low ones need privileges.
     if(socket->icmp&&address.ss_family==AF_INET)reinterpret_cast<sockaddr_in*>(&address)->sin_port=0;
+    // Windows delivers broadcasts to a UDP socket bound to the machine's own
+    // address; Linux only to one bound to any address, so LAN game discovery
+    // never arrived. Listen on any address and report the guest's choice back.
+    std::string asked=net::describe(address);
+    if(socket->udp&&address.ss_family==AF_INET){
+        auto& in=*reinterpret_cast<sockaddr_in*>(&address);
+        uint32_t ip=ntohl(in.sin_addr.s_addr);
+        if(ip&&ip!=0xffffffffu&&(ip>>24)!=127){socket->boundAddress=in.sin_addr;in.sin_addr.s_addr=htonl(INADDR_ANY);net::useLan(*socket);}
+    }
     int status=::bind(socket->fd,reinterpret_cast<sockaddr*>(&address),length);int error=errno;
-    NFS_RUNTIME_LOG(status?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"BLUR","Winsock: bind %08x %s%s%s",arg(0),net::describe(address).c_str(),status?" fallo: ":"",status?std::strerror(error):"");
+    NFS_RUNTIME_LOG(status?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"BLUR","Winsock: bind %08x %s%s%s",arg(0),asked.c_str(),status?" fallo: ":"",status?std::strerror(error):"");
     errno=error;ret(status?net::failErrno():0,3);
 }
 void socketListen(){
@@ -251,6 +312,7 @@ void socketConnect(){
     if(!length){ret(net::fail(net::wsaEfault),3);return;}
     auto* in=reinterpret_cast<sockaddr_in*>(&address);char text[INET_ADDRSTRLEN]{};inet_ntop(AF_INET,&in->sin_addr,text,sizeof text);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Winsock: connect %08x to %s:%u",handle,text,ntohs(in->sin_port));
+    if(net::lanDestination(address))net::useLan(*socket);
     if(::connect(socket->fd,reinterpret_cast<sockaddr*>(&address),length)==0){ret(0,3);return;}
     if(errno!=EINPROGRESS){ret(net::failErrno(),3);return;}
     if(socket->guestNonBlocking){socket->connecting=true;ret(net::fail(net::wsaEwouldblock),3);return;}
@@ -277,6 +339,7 @@ void socketSendTo(){
     sockaddr_storage address;socklen_t addressLength=0;
     if(arg(4)){addressLength=net::guestAddress(arg(4),arg(5),address);if(!addressLength){ret(net::fail(net::wsaEfault),6);return;}}
     const void* data=length?ptr(buffer,length):nullptr;
+    if(addressLength&&net::lanDestination(address))net::useLan(*socket);
     net::noteIcmpSend(*socket,data,length);
     ssize_t sent=net::blocking(*socket,POLLOUT,socket->sendTimeout,[&](int fd){
         return ::sendto(fd,data,length,int(flags&7)|MSG_NOSIGNAL,addressLength?reinterpret_cast<sockaddr*>(&address):nullptr,addressLength);});
@@ -336,6 +399,7 @@ void socketName(bool peer){
     sockaddr_storage address{};socklen_t length=sizeof address;
     int status=peer ? ::getpeername(socket->fd,reinterpret_cast<sockaddr*>(&address),&length) : ::getsockname(socket->fd,reinterpret_cast<sockaddr*>(&address),&length);
     if(status){ret(net::failErrno(),3);return;}
+    if(!peer&&socket->boundAddress.s_addr&&address.ss_family==AF_INET)reinterpret_cast<sockaddr_in*>(&address)->sin_addr=socket->boundAddress;
     ret(net::storeAddress(arg(1),arg(2),address,std::min<socklen_t>(length,16))?0:net::fail(net::wsaEfault),3);
 }
 void socketPeerName(){socketName(true);}
@@ -361,7 +425,7 @@ void socketOption(){
         switch(name){
         case 0x0004:result=set(SOL_SOCKET,SO_REUSEADDR,integer());break;
         case 0x0008:result=set(SOL_SOCKET,SO_KEEPALIVE,integer());break;
-        case 0x0020:result=set(SOL_SOCKET,SO_BROADCAST,integer());break;
+        case 0x0020:result=set(SOL_SOCKET,SO_BROADCAST,integer());if(integer())net::useLan(*socket);break;
         case 0x0100:result=set(SOL_SOCKET,SO_OOBINLINE,integer());break;
         case 0x1001:result=set(SOL_SOCKET,SO_SNDBUF,integer());break;
         case 0x1002:result=set(SOL_SOCKET,SO_RCVBUF,integer());break;
@@ -521,6 +585,7 @@ void wsaIoctl(){
         if(reinterpret_cast<sockaddr_in*>(&target)->sin_port==0)reinterpret_cast<sockaddr_in*>(&target)->sin_port=htons(9);
         int probe=::socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
         if(probe<0){ret(net::failErrno(),9);return;}
+        if(net::lanDestination(target)&&lanNetwork.load())android_setsocknetwork(net_handle_t(lanNetwork.load()),probe);
         sockaddr_in local{};socklen_t localLength=sizeof local;
         bool ok=::connect(probe,reinterpret_cast<sockaddr*>(&target),length)==0&&::getsockname(probe,reinterpret_cast<sockaddr*>(&local),&localLength)==0;
         int error=errno;::close(probe);
@@ -537,8 +602,7 @@ void wsaIoctl(){
     if(code!=0x4004747fu)throw GuestStop("WSAIoctl codigo pendiente: "+hex(code)+" desde "+hex(g_cur_func));
     std::vector<std::array<uint8_t,76>> rows;ifaddrs* list=nullptr;
     if(getifaddrs(&list)==0){
-        for(auto* entry=list;entry;entry=entry->ifa_next){
-            if(!entry->ifa_addr||entry->ifa_addr->sa_family!=AF_INET||!(entry->ifa_flags&IFF_UP))continue;
+        for(auto* entry:net::lanInterfaces(list)){
             std::array<uint8_t,76> row{};
             uint32_t flags=1|(entry->ifa_flags&IFF_BROADCAST?2:0)|(entry->ifa_flags&IFF_LOOPBACK?4:0)|(entry->ifa_flags&IFF_POINTOPOINT?8:0)|(entry->ifa_flags&IFF_MULTICAST?16:0);
             std::memcpy(row.data(),&flags,4);

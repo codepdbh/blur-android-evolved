@@ -101,29 +101,13 @@ Open:
 
 ## Key findings
 
-* Blur.exe is a post-unwrap SecuROM 7.42 memory image. Game code lives in
-  `.text` and in the wrapper section `.8thSin`; 2,208 obfuscated
-  `push/push/ret` calls and 1,607 slot stubs are rewritten in the local
-  analysis copy. OEP `0x00D44515`.
+* This is a port, motor for the game, only upload apks, no datafiles or complete game to sites.
 * BlurRebuilt and blur-macos are built on leaked Bizarre source: excluded.
 * Blur needs features the NFS ports did not: guest `setjmp/longjmp` (Lua),
   guest C++ exceptions (`_CxxThrowException`, 8 throw sites via one thunk),
   MSVCR90 as an import DLL (204 functions), XInput, `d3dx9_42`
   (incl. `D3DXCompileShader`), Bink as a DLL.
 
-## SecuROM-VM (found 2026-11-30)
-
-* 675 distinct VM bytecode programs (`push <bytecode>; call 0x0134EE00`),
-  at least some of them virtualized API calls (e.g. 0x00401496 =
-  `VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE)`).
-* The dispatcher (crack-supplied, 0x01FC9100) writes a 6-byte CPUID stub
-  into each of its 10 contexts and calls it; answered natively after a byte
-  check (`runtime/common/blur_securom_vm.c`).
-* VM exit is `popfd; popal; ret` to a pushed target: lifted as a checked
-  ret-as-jump for code >= 0x01FC9000 (`scripts/blur_lifter.py`).
-* Diagnostic oracle: `BLUR_NATIVE=1 BLUR_VM_TRACE=<dir>` logs the native
-  handler sequence; the same variable without BLUR_NATIVE logs the lifted one
-  (`runtime/host/blur_vm_trace.c`, Windows only).
 
 ## Host diagnostics (Windows, all opt-in)
 

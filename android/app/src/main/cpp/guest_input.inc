@@ -39,8 +39,12 @@ struct InputObject {
 // The Android gamepad as a DirectInput joystick (kind 4), laid out like an Xbox
 // pad under DirectInput: X/Y left stick, Z triggers (LT up, RT down), Rx/Ry right
 // stick, Rz centred; buttons A B X Y LB RB Back Start LS RS; one POV hat.
-struct InputPad {float axis[6]{};uint32_t buttons=0;int hatX=0,hatY=0;};
-InputPad inputPad;bool inputPadConnected=false;
+// trigger[]: LT and RT on their own for XInput (axis 2 is LT minus RT).
+struct InputPad {float axis[6]{};float trigger[2]{};uint32_t buttons=0;int hatX=0,hatY=0;};
+// One per XInput user: Android gamepads in the order they were connected
+// (split screen needs one pad per player). The DirectInput joystick is pad 0.
+InputPad inputPads[4];InputPad& inputPad=inputPads[0];bool inputPadConnected=false;
+uint32_t xinputPadMask=1;  // users that answer XInputGetState; user 0 always (touch overlay)
 std::atomic<int> inputPadAcquired{0};
 std::array<uint8_t,16> directInputGuid(uint32_t data1){
     std::array<uint8_t,16> guid={0,0,0,0,0xf3,0xc9,0xcf,0x11,0xbf,0xc7,0x44,0x45,0x53,0x54,0,0};
@@ -541,29 +545,52 @@ void testGuestInput(){
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Keyboard action switch passed: acquired guard, FORCESAVE remap, driving press/release");
 }
 // XInput 1.3 (Blur reads its pad through XInputGetState #2 / XInputSetState #3).
-// User 0 is the Android pad: an external controller or the touch overlay, both
-// fed into inputPad (DirectInput Xbox layout). It is always connected so the
-// game shows its Xbox glyphs and analog steering/throttle reach it unchanged.
+// User 0 is the first Android pad or the touch overlay, both fed into
+// inputPads[0] (DirectInput Xbox layout). It is always connected so the game
+// shows its Xbox glyphs and analog steering/throttle reach it unchanged.
+// Users 1-3 are further controllers, for split screen.
 uint32_t xinputPacket=0;
 int16_t xinputAxis(float v){v=std::max(-1.f,std::min(1.f,v));return int16_t(v<0?v*32768.f:v*32767.f);}
+// Test switch "vpad1" (files/blur_flags): XInput user 1 is a virtual pad, so
+// split screen can be checked with one controller. files/vpad1 holds its
+// state as "<pad buttons bit mask, hex> [LX] [LY] [RT]" (DirectInput order:
+// bit 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start; sticks -1..1, RT 0..1),
+// re-read every 100 ms.
+bool testPad(InputPad& pad){
+    static const bool on=guestTestFlag("vpad1");if(!on)return false;
+    static InputPad cached;static std::chrono::steady_clock::time_point next;
+    auto now=std::chrono::steady_clock::now();
+    if(now>=next){
+        next=now+std::chrono::milliseconds(100);cached=InputPad{};
+        if(FILE* input=std::fopen("/storage/emulated/0/Android/data/com.androidevolved.blur/files/vpad1","r")){
+            unsigned buttons=0;float lx=0,ly=0,rt=0;
+            if(std::fscanf(input,"%x %f %f %f",&buttons,&lx,&ly,&rt)>=1){cached.buttons=buttons;cached.axis[0]=lx;cached.axis[1]=ly;cached.trigger[1]=rt;cached.axis[2]=-rt;}
+            std::fclose(input);
+        }
+    }
+    pad=cached;return true;
+}
 void xinputGetState(){
     uint32_t user=arg(0),state=arg(1);
-    if(user!=0||!state){ret(0x48f,2);return;}  // ERROR_DEVICE_NOT_CONNECTED
+    InputPad pad;
+    if(!(user==1&&state&&testPad(pad))){
+     std::lock_guard<std::mutex> lock(inputMutex);
+     if(user>3||!state||!(xinputPadMask>>user&1)){ret(0x48f,2);return;}  // ERROR_DEVICE_NOT_CONNECTED
+     pad=inputPads[user];}
     static const uint16_t map[10]={0x1000,0x2000,0x4000,0x8000,0x0100,0x0200,0x0020,0x0010,0x0040,0x0080};
-    uint16_t buttons=0;for(unsigned i=0;i<10;++i)if(inputPad.buttons>>i&1)buttons|=map[i];
-    if(inputPad.hatY<0)buttons|=1;if(inputPad.hatY>0)buttons|=2;if(inputPad.hatX<0)buttons|=4;if(inputPad.hatX>0)buttons|=8;
-    float z=inputPad.axis[2];
+    uint16_t buttons=0;for(unsigned i=0;i<10;++i)if(pad.buttons>>i&1)buttons|=map[i];
+    if(pad.hatY<0)buttons|=1;if(pad.hatY>0)buttons|=2;if(pad.hatX<0)buttons|=4;if(pad.hatX>0)buttons|=8;
     write32(state,++xinputPacket);
     auto* p=static_cast<uint8_t*>(ptr(state+4,12));
-    std::memcpy(p,&buttons,2);p[2]=uint8_t(std::max(0.f,-z)*255.f);p[3]=uint8_t(std::max(0.f,z)*255.f);
-    int16_t axes[4]={xinputAxis(inputPad.axis[0]),xinputAxis(-inputPad.axis[1]),xinputAxis(inputPad.axis[3]),xinputAxis(-inputPad.axis[4])};
+    std::memcpy(p,&buttons,2);p[2]=uint8_t(pad.trigger[0]*255.f);p[3]=uint8_t(pad.trigger[1]*255.f);
+    int16_t axes[4]={xinputAxis(pad.axis[0]),xinputAxis(-pad.axis[1]),xinputAxis(pad.axis[3]),xinputAxis(-pad.axis[4])};
     std::memcpy(p+4,axes,8);
     ret(0,2);
 }
 std::atomic<uint32_t> xinputVibration{0};  // low word: left motor, high: right (read by GameActivity)
 void xinputSetState(){
     uint32_t user=arg(0),vibration=arg(1);
-    if(user!=0){ret(0x48f,2);return;}
-    if(vibration)xinputVibration=read32(vibration);
+    {std::lock_guard<std::mutex> lock(inputMutex);if(user>3||!(xinputPadMask>>user&1)){ret(0x48f,2);return;}}
+    if(vibration&&user==0)xinputVibration=read32(vibration);
     ret(0,2);
 }

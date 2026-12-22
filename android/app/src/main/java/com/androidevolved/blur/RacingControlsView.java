@@ -153,6 +153,13 @@ final class RacingControlsView extends View {
             add(cx+pad*.5f,cy-pad/2,pad,"right",0xcd);
             add(w-96,bottom-110,76,"accept",0x1c);
             add(w-176,bottom-62,56,"back",0x01);    // Most Wanted: Escape in menus and pause in races
+            // Blur's menu help bar offers more keys than Enter/Escape: "Shift Actualizar",
+            // "Ctrl Alojar partida", "Ctrl Reiniciar puntuaciones"... They are the RIGHT
+            // Shift and Ctrl (pad X and Y): the left ones only act in a race. Labelled as
+            // the game shows them.
+            add(w-170,bottom-142,50,"Shift",0x36);
+            add(w-244,bottom-104,50,"Ctrl",0x9d);
+            add(w-83,bottom-166,50,"F1",0x3b);      // starts the race from a multiplayer lobby (pad Start)
             add(w/2-23,bottom-46,46,"keyboard",TEXT);
         }
         invalidate();

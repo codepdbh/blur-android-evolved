@@ -92,18 +92,40 @@ void setActiveWindow(){
     uint32_t old=activeWindow;activeWindow=handle;if(old)windowMessage(old,8,handle,0);if(handle)windowMessage(handle,7,old,0);ret(old,1);
 }
 void setForegroundWindow(){uint32_t handle=arg(0);if(!windows.count(handle)){lastError=1400;ret(0,1);return;}activeWindow=handle;windowMessage(handle,0x1c,1,guestThreadId);windowMessage(handle,6,1,0);ret(1,1);}
+constexpr uint32_t pointerPending=0xffffffffu;  // lParam placeholder of queued mouse messages
 struct GuestMessage {uint32_t hwnd,message,wparam,lparam,time;int32_t x=0,y=0;};
 std::mutex messageMutex;
 std::deque<GuestMessage> windowMessages;
 uint32_t messageTime(){return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
-struct RawKeyboardInput{uint16_t makeCode,flags,vkey;uint32_t message;};
+struct RawKeyboardInput{uint16_t makeCode,flags,vkey;uint32_t message;uint16_t mouseButtons=0;};   // mouseButtons: RI_MOUSE_*, a mouse event
 constexpr uint32_t rawInputHandleBase=0x0ad00000u,rawInputSlots=256;
 std::array<RawKeyboardInput,rawInputSlots> rawInputs{};
 uint32_t rawInputNext=0;
 uint32_t rawKeyboardTarget=0;   // 0: not registered; UINT32_MAX: focus window
+uint32_t rawMouseTarget=0;      // same, for the mouse
+// The menus take mouse buttons only from raw input. A button waits until the menu has
+// seen the pointer arrive, and stays down long enough for a slow frame to notice it.
+constexpr uint32_t rawClickSettleMs=80,rawClickHoldMs=150;
+uint32_t rawMouseDue=0;
+uint32_t menuClickDeadline=0;
+bool menuClickPending=false;     // a press was delivered and the menus have not been offered it yet
+void enqueueRawMouseButton(bool down){   // messageMutex held
+    if(!rawMouseTarget)return;
+    uint32_t now=messageTime(),due=now+(down?rawClickSettleMs:0);
+    if(int32_t(rawMouseDue-due)>0)due=rawMouseDue;
+    rawMouseDue=due+(down?rawClickHoldMs:rawClickSettleMs);
+    uint32_t handle=rawInputHandleBase+(rawInputNext++&(rawInputSlots-1))*4;
+    RawKeyboardInput input{};input.mouseButtons=down?1:2;   // RI_MOUSE_LEFT_BUTTON_DOWN / UP
+    rawInputs[(handle-rawInputHandleBase)/4]=input;
+    windowMessages.push_back({rawMouseTarget==UINT32_MAX?0u:rawMouseTarget,0xffu,0u,handle,due});
+    // The game follows WM_MOUSEMOVE only between the button's press and release, so the
+    // finger's place goes right after the press: the click lands there, not where the
+    // cursor was before.
+    if(down)windowMessages.push_back({0,0x200u,1u,pointerPending,due});
+}
 void enqueueGuestKey(unsigned scan,bool down){
     uint32_t key=0;
-    switch(scan){case 1:key=0x1b;break;case 0xe:key=8;break;case 0x1c:key=13;break;case 0xf:key=9;break;case 0x39:key=32;break;case 0x2a:key=16;break;case 0x1d:key=17;break;case 0x38:key=18;break;
+    switch(scan){case 1:key=0x1b;break;case 0xe:key=8;break;case 0x1c:key=13;break;case 0xf:key=9;break;case 0x39:key=32;break;case 0x2a:case 0x36:key=16;break;case 0x1d:case 0x9d:key=17;break;case 0x38:key=18;break;case 0x3b:key=0x70;break;
         case 0xc8:key=0x26;break;case 0xd0:key=0x28;break;case 0xcb:key=0x25;break;case 0xcd:key=0x27;break;
         default:{const unsigned letters[]={0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,0x31,0x18,0x19,0x10,0x13,0x1f,0x14,0x16,0x2f,0x11,0x2d,0x15,0x2c};
             for(unsigned i=0;i<26;++i)if(scan==letters[i])key='A'+i;
@@ -127,7 +149,6 @@ void enqueueGuestText(const std::vector<uint32_t>& characters){
 // Touch as mouse: Android writes the pointer as a fraction of the game view; it is
 // turned into client coordinates of the active window under the machine lock.
 std::atomic<float> guestPointerX{0.5f},guestPointerY{0.5f};
-constexpr uint32_t pointerPending=0xffffffffu;  // lParam placeholder of queued mouse messages
 uint32_t captureWindow{};
 std::pair<int32_t,int32_t> pointerInWindow(){
     auto window=windows.find(activeWindow);
@@ -145,26 +166,66 @@ void enqueueGuestPointer(int phase){  // 0 down, 1 move, 2 up
     windowMessages.push_back({0,0x200u,phase==2?0u:1u,pointerPending,messageTime()});
     if(phase==0)windowMessages.push_back({0,0x201u,1u,pointerPending,messageTime()});
     if(phase==2)windowMessages.push_back({0,0x202u,0u,pointerPending,messageTime()});
+    if(phase!=1)enqueueRawMouseButton(phase==0);
 }
 void setCapture(){uint32_t old=captureWindow;captureWindow=windows.count(arg(0))?arg(0):0;ret(old,1);}
 void releaseCapture(){captureWindow=0;ret(1,0);}
 bool takeWindowMessage(uint32_t output,uint32_t handle,uint32_t minimum,uint32_t maximum,bool remove){
     std::lock_guard<std::mutex> lock(messageMutex);
     for(auto it=windowMessages.begin();it!=windowMessages.end();++it){
+        if(int32_t(it->time-messageTime())>0)continue;   // a raw click that is not due yet
         GuestMessage value=*it;if(!value.hwnd&&(value.message==0xff||(value.message>=0x100&&value.message<=0x109)||(value.message>=0x200&&value.message<=0x20d)))value.hwnd=activeWindow;
         if(value.message>=0x200&&value.message<=0x20d&&value.lparam==pointerPending){
             auto point=pointerInWindow();value.lparam=uint32_t(point.first&0xffff)|uint32_t(point.second&0xffff)<<16;
             if(auto window=windows.find(value.hwnd);window!=windows.end()){value.x=window->second.x+point.first;value.y=window->second.y+point.second;}
         }
         if(value.message!=0x12&&((handle&&handle!=value.hwnd)||((minimum||maximum)&&(value.message<minimum||value.message>maximum))))continue;
+        if(remove&&value.message==0xff&&value.lparam-rawInputHandleBase<rawInputSlots*4&&rawInputs[(value.lparam-rawInputHandleBase)/4].mouseButtons==1){menuClickPending=true;menuClickDeadline=messageTime()+rawClickHoldMs*4;}
         std::memcpy(ptr(output,28),&value,28);if(remove)windowMessages.erase(it);return true;
     }
     return false;
 }
+// Offers a click to the front end's gadgets. Every gadget has a mouse test (0x00763650,
+// vtable slot 0x4C: hit box against the cursor, then the MouseClickInBox message the menu
+// scripts handle), but nothing in Blur.exe calls that slot, so clicks never reached the
+// menus. Run it over the gadgets of every page, once per press. The game's cursor gets
+// the finger's place a frame after the button, so the test waits for it and then asks for
+// the held button (+0x17C) instead of the press edge, which is over by then.
+void offerMenuClick(){
+    constexpr uint32_t cursorObject=0x01242B68u,cursorTable=0x00EE9998u,pageArray=0x010C34ACu,pageCount=0x010C34B4u,mouseTest=0x00763650u;
+    if(!menuClickPending)return;
+    if(int32_t(messageTime()-menuClickDeadline)>0){menuClickPending=false;return;}
+    uint32_t cursor=read32(cursorObject);
+    if(!cursor||read32(cursor)!=cursorTable)return;
+    g_ecx=cursor;
+    if(!(callGuest(read32(cursorTable+0x18),{})&0xffu))return;
+    static const uint32_t position=allocate(8);
+    g_ecx=cursor;callGuest(read32(cursorTable+0x10),{position,position+4});
+    float x,y;std::memcpy(&x,ptr(position,4),4);std::memcpy(&y,ptr(position+4,4),4);
+    if(std::fabs(x-guestPointerX.load())>.01f||std::fabs(y-guestPointerY.load())>.01f)return;
+    menuClickPending=false;
+    std::vector<uint32_t> gadgets;
+    uint32_t pages=read32(pageArray),count=read32(pageCount);
+    for(uint32_t i=0;i<count&&i<256;++i){
+        uint32_t page=read32(pages+i*4);if(!page)continue;
+        uint32_t list=read32(page+0x32c),size=read32(page+0x334);
+        for(uint32_t k=0;k<size&&k<65536;++k)if(uint32_t gadget=read32(list+k*4))
+            if((read32(gadget+0xb0)&0x80u)&&read32(read32(gadget)+0x4c)==mouseTest)gadgets.push_back(gadget);
+    }
+    for(uint32_t gadget:gadgets){
+        auto* mode=static_cast<uint8_t*>(ptr(gadget+0x17c,1));uint8_t saved=*mode;
+        *mode=1;g_ecx=gadget;callGuest(mouseTest,{});*mode=saved;
+        auto* hover=static_cast<uint8_t*>(ptr(gadget+0x104,1));
+        if(*hover)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Menu click on gadget %08x",read32(gadget+0x164));
+        *hover=0;   // a finger does not stay over the item
+    }
+}
 void peekMessage(){
     if(!arg(0)||(arg(1)&&arg(1)!=UINT32_MAX&&!windows.count(arg(1)))){lastError=1400;ret(0,5);return;}
     if(arg(4)&0xfffcu)throw GuestStop("PeekMessage flags pending: "+hex(arg(4)));
-    ret(takeWindowMessage(arg(0),arg(1),arg(2),arg(3),arg(4)&1),5);
+    bool found=takeWindowMessage(arg(0),arg(1),arg(2),arg(3),arg(4)&1);
+    if(!found)offerMenuClick();
+    ret(found,5);
 }
 void getMessage(){
     if(!arg(0)||(arg(1)&&arg(1)!=UINT32_MAX&&!windows.count(arg(1)))){lastError=1400;ret(UINT32_MAX,4);return;}

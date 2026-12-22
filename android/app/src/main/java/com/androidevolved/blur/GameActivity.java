@@ -159,6 +159,7 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeNetworkIdentity(long identity);
     private static native void nativeGamepadConnected(boolean connected);
     private static native void nativeGamepadDevices(int[] ids);
+    private static native void nativeLanNetwork(long handle);
     private static native void nativeMinimapTop(boolean top);
     private static native void nativeBackBuffers(int count);
     private static native void nativeCpuTextures(boolean enabled);
@@ -321,6 +322,29 @@ public final class GameActivity extends NativeActivity {
             lanBroadcasts.setReferenceCounted(false);
         }
         if (hold) lanBroadcasts.acquire(); else lanBroadcasts.release();
+        if (hold) watchLanNetwork();
+    }
+    // The Wi-Fi (or Ethernet) network for LAN games: when Android keeps mobile
+    // data as the default network (Wi-Fi without internet, another phone's
+    // hotspot) the game's broadcasts and LAN packets would leave through it and
+    // the phones never see each other. The native side ties LAN sockets to it.
+    private android.net.ConnectivityManager.NetworkCallback lanNetworkCallback;
+    private void watchLanNetwork() {
+        if (lanNetworkCallback != null) return;
+        android.net.ConnectivityManager connectivity = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (connectivity == null) return;
+        android.net.NetworkRequest request = new android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+                .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build();
+        lanNetworkCallback = new android.net.ConnectivityManager.NetworkCallback() {
+            private android.net.Network current;
+            @Override public void onAvailable(android.net.Network network) {current = network; nativeLanNetwork(network.getNetworkHandle());}
+            @Override public void onLost(android.net.Network network) {if (network.equals(current)) {current = null; nativeLanNetwork(0);}}
+        };
+        try { connectivity.registerNetworkCallback(request, lanNetworkCallback); }
+        catch (RuntimeException e) { android.util.Log.w("BLUR", "LAN network watch failed", e); lanNetworkCallback = null; }
     }
     // After 3 minutes in the game (time in the foreground), once per launch:
     // the official developer channel.

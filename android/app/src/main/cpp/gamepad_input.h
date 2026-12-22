@@ -114,8 +114,8 @@ private:
             want.fill(false);
         }else{
             want[0xc8]=up||past(-stickY_,0xc8);want[0xd0]=down||past(stickY_,0xd0);
-            want[0x1c]=buttons_[A]||buttons_[Start];want[0x01]=buttons_[B]||buttons_[Select];
-            want[0x39]=buttons_[X];want[0x2a]=buttons_[Y];
+            want[0x1c]=buttons_[A];want[0x3b]=buttons_[Start];want[0x01]=buttons_[B]||buttons_[Select];
+            want[0x36]=buttons_[X];want[0x9d]=buttons_[Y];   // the menus' X and Y: right Shift, right Ctrl
         }
         driving_=driving;sentEmulation_=emulate_;
         if(!emulate_)want.fill(false);

@@ -911,19 +911,27 @@ extern "C" recomp_func_t recomp_lookup(uint32_t va) {
 extern "C" int nfs_guest_readable(uint32_t va,uint32_t n){return memory&&memory->readable(va,n);}
 // Blur's Lua binding NetServices.NetworkConnectionActive (0x00C17180, a C
 // closure the Lua VM calls indirectly): lua_pushboolean(L, adapterMonitor.connected)
-// with the monitor's byte at 0x011B3749, then return 1. Profile/Boot.lua opens the
-// online-account screen (Account/NetLogin.lua) at start-up on PC only when it is
-// true; with it false the game boots straight into offline play, as on a PC
-// without a network. Blur's online services (Demonware) are shut down, so unless
-// the player asks for the login screen the binding answers false. Sockets, LAN
-// and GetAdaptersInfo stay as they are.
+// with the monitor's byte at 0x011B3749, then return 1. Profile/Boot.lua asks it
+// once after "press start" (Boot_TryConnection, and again through
+// net_CanReconnectToDemonware) and on PC opens the online-account screen
+// (Account/NetLogin.lua) when it is true. Blur's online services (Demonware) are
+// shut down, so unless the player asks for that screen the start-up check
+// answers false and the game boots straight into the menus. Every later call
+// gets the real adapter state: the LAN and online screens ask it again and,
+// with false, refused LAN play ("No hay ninguna conexion de red").
 std::atomic<bool> showOnlineLogin{false};
 void networkConnectionActiveBinding(){
     uint32_t state=arg(0);uint8_t connected=*static_cast<const uint8_t*>(ptr(0x011B3749u,1));
-    bool reported=connected&&showOnlineLogin.load();
-    static bool logged=false;
-    if(!logged){logged=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","NetServices.NetworkConnectionActive: adapter %s, reported %s (online login %s)",
-        connected?"connected":"down",reported?"true":"false",showOnlineLogin.load()?"shown":"skipped");}
+    // The boot check: the first call and its repeat within the same moment.
+    static std::chrono::steady_clock::time_point bootCheck{};
+    static bool bootSeen=false;
+    auto now=std::chrono::steady_clock::now();
+    if(!bootSeen){bootSeen=true;bootCheck=now;}
+    bool boot=now-bootCheck<std::chrono::seconds(2);
+    bool reported=connected&&(showOnlineLogin.load()||!boot);
+    static int calls=0;
+    if(++calls<=20)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","NetServices.NetworkConnectionActive #%d: adapter %s, reported %s%s",
+        calls,connected?"connected":"down",reported?"true":"false",boot&&!showOnlineLogin.load()?" (start-up check: online login skipped)":"");
     callGuest(0x00AE2D90u,{state,reported?1u:0u},8);   // lua_pushboolean (cdecl: the caller pops 8 bytes)
     ret(1,0);
 }
@@ -1161,6 +1169,12 @@ std::string connectGuestRuntime(const char* executable) {
             {const float fov=blur_widescreen_menu_fov(aspect);uint32_t bits;std::memcpy(&bits,&fov,4);
              if(read32(0x00E8C2A0u)!=0x3f833333u)throw GuestStop("menu field of view constant not found");
              write32(0x00E8C2A0u,bits);}
+            // Clickable menu items look for the cursor at x*858-109, a 16:9 screen in the menus' 480-line
+            // units. Wider, a tap missed the item under the finger, more the farther from the centre.
+            if(aspect>16.f/9.f*1.01f){
+                if(read32(0x00EA7A54u)!=0x44568000u||read32(0x00EA7A50u)!=0x42da0000u)throw GuestStop("menu cursor constants not found");
+                const float span=480.f*aspect,margin=span*.5f-320.f;uint32_t bits;
+                std::memcpy(&bits,&span,4);write32(0x00EA7A54u,bits);std::memcpy(&bits,&margin,4);write32(0x00EA7A50u,bits);}
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Wide display aspect %.3f; proportional HUD and original camera retained",aspect);
         }else NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","Widescreen disabled: original 4:3 geometry");
         memory->commit(stackBase,stackSize); memory->commit(tib,0x1000);
@@ -1215,10 +1229,20 @@ bool guestDrivingControls() {return inputDrivingMode.load();}
 std::mutex guestNoticeMutex;std::string guestNotice;
 void postGuestNotice(const std::string& text){std::lock_guard<std::mutex> lock(guestNoticeMutex);guestNotice=text;}
 std::string takeGuestNotice(){std::lock_guard<std::mutex> lock(guestNoticeMutex);std::string text;text.swap(guestNotice);return text;}
-void setGuestPad(const float axes[6],uint32_t buttons,int hatX,int hatY){
+void setGuestPad(unsigned user,const float axes[6],float leftTrigger,float rightTrigger,uint32_t buttons,int hatX,int hatY){
+    if(user>3)return;
     std::lock_guard<std::mutex> lock(inputMutex);
-    for(unsigned i=0;i<6;++i)inputPad.axis[i]=std::max(-1.f,std::min(1.f,axes[i]));
-    inputPad.buttons=buttons;inputPad.hatX=hatX;inputPad.hatY=hatY;
+    InputPad& pad=inputPads[user];
+    for(unsigned i=0;i<6;++i)pad.axis[i]=std::max(-1.f,std::min(1.f,axes[i]));
+    pad.trigger[0]=std::max(0.f,std::min(1.f,leftTrigger));pad.trigger[1]=std::max(0.f,std::min(1.f,rightTrigger));
+    pad.buttons=buttons;pad.hatX=hatX;pad.hatY=hatY;
+}
+void setGuestPadUsers(uint32_t mask){
+    std::lock_guard<std::mutex> lock(inputMutex);
+    mask=(mask|1u)&15u;
+    if(mask!=xinputPadMask)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","XInput users connected: mask %x",unsigned(mask));
+    for(unsigned user=1;user<4;++user)if(!(mask>>user&1))inputPads[user]=InputPad{};
+    xinputPadMask=mask;
 }
 void setGuestPadConnected(bool connected){
     std::lock_guard<std::mutex> lock(inputMutex);
@@ -1256,6 +1280,9 @@ void setGuestPointer(float x,float y,int phase){
 }
 void typeGuestText(const std::vector<uint32_t>& characters){enqueueGuestText(characters);}
 void setGuestOnlineServer(const std::string& host){std::lock_guard<MachineMutex> lock(machine);if(!memory&&!host.empty())onlineServer=host;}
+void setGuestLanNetwork(uint64_t handle){
+    if(lanNetwork.exchange(handle)!=handle)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","LAN network: %s",handle?"Wi-Fi":"none");
+}
 void setGuestNetworkIdentity(uint64_t identity){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;
     for(unsigned i=0;i<6;++i)guestNetworkMac[i]=uint8_t(identity>>(8*i));

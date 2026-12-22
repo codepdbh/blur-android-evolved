@@ -69,8 +69,8 @@ void userObjectInformationW(){
     ret(1,5);
 }
 void findWindowNone(){ret(0,2);}                  // FindWindowA: no other instance's window
-// BOOL RegisterRawInputDevices(RAWINPUTDEVICE* devices, count, size): only the
-// keyboard (usage page 1, usage 6) has a source on Android; it is delivered as
+// BOOL RegisterRawInputDevices(RAWINPUTDEVICE* devices, count, size): the
+// keyboard (usage page 1, usage 6) and the mouse (usage 2, from touches) are delivered as
 // WM_INPUT to the target window (or the focus window when none is given).
 void registerRawInputDevices(){
     uint32_t devices=arg(0),count=arg(1),size=arg(2);
@@ -80,21 +80,29 @@ void registerRawInputDevices(){
         uint16_t page=uint16_t(read32(d)),usage=uint16_t(read32(d)>>16);uint32_t flags=read32(d+4),target=read32(d+8);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","RegisterRawInputDevices page=%u usage=%u flags=%x target=%08x",page,usage,flags,target);
         if(page==1&&usage==6)rawKeyboardTarget=(flags&1)?0:(target?target:UINT32_MAX);  // RIDEV_REMOVE
+        if(page==1&&usage==2)rawMouseTarget=(flags&1)?0:(target?target:UINT32_MAX);
     }
     ret(1,3);
 }
 // UINT GetRawInputData(HRAWINPUT, command, data, size*, headerSize): RID_INPUT
-// (0x10000003) or RID_HEADER (0x10000005) of a keyboard event posted above.
+// (0x10000003) or RID_HEADER (0x10000005) of a keyboard or mouse event posted above.
 void rawInputData(){
     uint32_t handle=arg(0),command=arg(1),data=arg(2),size=arg(3),header=arg(4);
     if(header!=16||!size||(command!=0x10000003&&command!=0x10000005)||handle<rawInputHandleBase||handle>=rawInputHandleBase+rawInputSlots*4||(handle&3)){
         lastError=87;ret(0xffffffffu,5);return;}
-    uint32_t need=command==0x10000003?32:16;
+    RawKeyboardInput input;{std::lock_guard<std::mutex> lock(messageMutex);input=rawInputs[(handle-rawInputHandleBase)/4];}
+    const bool mouse=input.mouseButtons!=0;const uint32_t total=mouse?40:32;
+    uint32_t need=command==0x10000003?total:16;
     if(!data){write32(size,need);ret(0,5);return;}
     if(read32(size)<need){lastError=122;ret(0xffffffffu,5);return;}
-    RawKeyboardInput input;{std::lock_guard<std::mutex> lock(messageMutex);input=rawInputs[(handle-rawInputHandleBase)/4];}
-    write32(data,1);write32(data+4,32);write32(data+8,0x0ad0beefu);write32(data+12,0);   // RIM_TYPEKEYBOARD, size, hDevice, wParam
-    if(need==32){
+    write32(data,mouse?0:1);write32(data+4,total);write32(data+8,0x0ad0beefu);write32(data+12,0);   // RIM_TYPEMOUSE/KEYBOARD, size, hDevice, wParam
+    if(mouse){
+        // RAWMOUSE: buttons only; the position comes from WM_MOUSEMOVE.
+        if(need==total){std::memset(ptr(data+16,24),0,24);write32(data+20,input.mouseButtons);}
+        static unsigned clicks=0;if(++clicks<=12)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"BLUR","GetRawInputData mouse buttons=%x from=%08x",input.mouseButtons,g_cur_func);
+        ret(need,5);return;
+    }
+    if(need==total){
         auto* k=static_cast<uint8_t*>(ptr(data+16,16));std::memset(k,0,16);
         std::memcpy(k,&input.makeCode,2);std::memcpy(k+2,&input.flags,2);std::memcpy(k+6,&input.vkey,2);std::memcpy(k+8,&input.message,4);
     }
